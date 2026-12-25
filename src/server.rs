@@ -121,7 +121,20 @@ impl Server {
             e.passing(if tk.family == Family::Tekken && job.ids.ends_with(&[tk.c.think, tk.c.think_end]) { 2 } else { 0 });
             let swapped = e.switch_to(&job.ids);
             // what the answer may copy is made ready meanwhile, so that it does not hold up the first word
-            let ((cached, _), texts) = std::thread::scope(|s| { let texts = s.spawn(|| sources.of(&tk, &job.ids)); (e.prepare(&job.ids), texts.join().unwrap_or_default()) });
+            let ((cached, _), texts) = std::thread::scope(|s| {
+                let texts = s.spawn(|| sources.of(&tk, &job.ids));
+                let prefill_start = Instant::now();
+                let mut progress_shown = false;
+                let r = e.prepare_with_progress(&job.ids, &mut |done, total| {
+                    if total <= 2048 { return; }
+                    progress_shown = true;
+                    let secs = prefill_start.elapsed().as_secs_f64().max(1e-9);
+                    print!("\r{} prefilling {done}/{total} tokens ({:.0}%) at {:.1} tok/s", clock(), 100.0 * done as f64 / total as f64, done as f64 / secs);
+                    let _ = std::io::stdout().flush();
+                });
+                if progress_shown { println!(); }
+                (r, texts.join().unwrap_or_default())
+            });
             e.sources(texts);
             let read_ms = t.elapsed().as_secs_f64() * 1000.0;
             if job.cancel.load(SeqCst) { println!("{} request cancelled while reading ({} tokens)", clock(), job.ids.len()); continue; }

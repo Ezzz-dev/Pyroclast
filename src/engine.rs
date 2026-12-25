@@ -1593,7 +1593,9 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
     // ------------------------------------------------------------ sessions
     /// Brings the state to just before the last token of `ids`, reusing as much of the current sequence as possible.
     /// Returns (tokens reused, tokens processed).
-    pub fn prepare(&mut self, ids: &[u32]) -> (usize, usize) {
+    pub fn prepare(&mut self, ids: &[u32]) -> (usize, usize) { self.prepare_impl(ids, None) }
+    pub fn prepare_with_progress(&mut self, ids: &[u32], progress: &mut dyn FnMut(usize, usize)) -> (usize, usize) { self.prepare_impl(ids, Some(progress)) }
+    fn prepare_impl(&mut self, ids: &[u32], progress: Option<&mut dyn FnMut(usize, usize)>) -> (usize, usize) {
         let want = ids.len() - 1;
         let same = self.tokens.iter().zip(ids).take_while(|(a, b)| a == b).count().min(want);
         if self.tokens.len() > same { self.go_back(same); }
@@ -1603,7 +1605,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         for (at, p) in self.pictures.clone() { if at < want && at + p.tokens() > reused && p.seen().is_none() && !self.cancel.load(Relaxed) { self.read_picture(&p); } }
         // what will be missing in the next prompt is read after the checkpoint, together with the last token, when the answer begins
         let (stays, passes) = rest.split_at((ids.len() - std::mem::take(&mut self.passing).min(ids.len())).clamp(reused, want) - reused);
-        if stays.len() <= 4 && stays.iter().all(|&t| word(t) == t) { let next = (want + 1).min(self.max_ctx()); self.fit_kv(next); if !stays.is_empty() { self.feed(stays, 1, None); } } else { self.prefill(stays, None); }
+        if stays.len() <= 4 && stays.iter().all(|&t| word(t) == t) { let next = (want + 1).min(self.max_ctx()); self.fit_kv(next); if !stays.is_empty() { self.feed(stays, 1, None); } } else { self.prefill_with(stays, None, progress); }
         self.splits.clear();
         self.mark(false);
         debug_assert!(passes.len() < 2);
@@ -1810,7 +1812,8 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
     }
 
     /// Reads tokens in chunks; `logits` also gets the logits of every position from the given one on (for checks; slow).
-    pub fn prefill(&mut self, ids: &[u32], mut logits: Option<(usize, &mut dyn FnMut(&[f32]))>) {
+    pub fn prefill(&mut self, ids: &[u32], logits: Option<(usize, &mut dyn FnMut(&[f32]))>) { self.prefill_with(ids, logits, None) }
+    fn prefill_with(&mut self, ids: &[u32], mut logits: Option<(usize, &mut dyn FnMut(&[f32]))>, mut progress: Option<&mut dyn FnMut(usize, usize)>) {
         self.wait_service();
         if self.m.store.on_ssd {
             // a prompt needs all spare places; copies of the draft head's experts may have taken some
@@ -1854,6 +1857,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
             self.prompt_pairs(ids, at, t);
             self.tokens.extend_from_slice(&ids[at..at + t]);
             at += t;
+            if let Some(f) = progress.as_mut() { f(at, ids.len()); }
             if at < ids.len() && self.complete() { self.mark(split == Some(t)); }
         }
         self.main.sync();
@@ -2240,6 +2244,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
 
 impl crate::run::Engine for Engine {
     fn prepare(&mut self, ids: &[u32]) -> (usize, usize) { Engine::prepare(self, ids) }
+    fn prepare_with_progress(&mut self, ids: &[u32], progress: &mut dyn FnMut(usize, usize)) -> (usize, usize) { Engine::prepare_with_progress(self, ids, progress) }
     fn generate(&mut self, first: u32, max: usize, sp: &Sampling, rules: Option<&mut Rules>, f: &mut dyn FnMut(u32) -> bool) { Engine::generate(self, first, max, sp, rules, f) }
     fn feed(&mut self, ids: &[u32], n: usize, logits: Option<&mut dyn FnMut(&[f32])>) { Engine::feed(self, ids, n, logits) }
     fn prefill(&mut self, ids: &[u32]) { Engine::prefill(self, ids, None) }

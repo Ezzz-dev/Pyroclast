@@ -1,7 +1,7 @@
 // OpenAI chat messages -> Qwen4's prompt, and its tool calls -> JSON. The layout follows the chat template in the GGUF file; as the
 // template's own notes ask, the text of a message never becomes a control token.
 use crate::json::J;
-use crate::prompt::{meaning_of, role, url, Look, Memory, Out, Prompt, Start, PICTURE};
+use crate::prompt::{meaning_of, preserve_thinking, role, url, Look, Memory, Out, Prompt, Start, PICTURE};
 use crate::tok::{qwen::*, Tokenizer};
 
 fn part(p: &J) -> Result<&str, String> {
@@ -80,6 +80,7 @@ pub fn tools(body: &J) -> Vec<(String, J)> {
 pub fn build(body: &J, tk: &Tokenizer, memory: &Memory, look: Option<Look>) -> Result<Prompt, String> {
     let msgs = body.get("messages").ok_or("'messages' is missing")?.arr();
     if msgs.is_empty() { return Err("'messages' is empty".into()); }
+    let keep = preserve_thinking(body) != Some(false);
     let mut o = Out { tk, ids: vec![], buf: String::new(), look, pictures: vec![] };
     let effort = effort(body)?;
     let choice = body.get("tool_choice");
@@ -114,11 +115,12 @@ pub fn build(body: &J, tk: &Tokenizer, memory: &Memory, look: Option<Look>) -> R
                 order = m.get("tool_calls").map_or(&[][..], |c| c.arr()).iter().filter_map(|c| c.get("id")?.str()).collect();
                 open = i + 1 == msgs.len() && m.get("prefix").is_some_and(|p| p.is_true());
                 o.open("assistant");
-                match meaning_of(m).filter(|_| !open).and_then(|k| memory.get(&k)) {
+                match meaning_of(m).filter(|_| !open && keep).and_then(|k| memory.get(&k)) {
                     Some(ids) => { o.flush(); o.ids.extend(ids); } // its own words, thoughts included
                     None => {
+                        let thoughts = if keep { m.get("reasoning_content").or(m.get("reasoning")).and_then(|t| t.str()).unwrap_or("") } else { "" };
                         o.special(THINK);
-                        o.text(m.get("reasoning_content").or(m.get("reasoning")).and_then(|t| t.str()).unwrap_or("").trim());
+                        o.text(thoughts.trim());
                         o.special(THINK_END);
                         o.text(text(m)?.trim());
                         o.calls(m, "", "")?;

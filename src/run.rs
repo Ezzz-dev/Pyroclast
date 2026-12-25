@@ -59,6 +59,8 @@ fn prefill_cost_limits() {
 /// One model on one GPU with one conversation at a time. src/engine.rs implements it once per model.
 pub trait Engine: Send {
     fn prepare(&mut self, ids: &[u32]) -> (usize, usize);
+    /// Like `prepare`, calling `progress(done, total)` after each prompt chunk is read.
+    fn prepare_with_progress(&mut self, ids: &[u32], _progress: &mut dyn FnMut(usize, usize)) -> (usize, usize) { self.prepare(ids) }
     fn generate(&mut self, first: u32, max: usize, sp: &Sampling, rules: Option<&mut Rules>, f: &mut dyn FnMut(u32) -> bool);
     fn feed(&mut self, ids: &[u32], n: usize, logits: Option<&mut dyn FnMut(&[f32])>);
     fn prefill(&mut self, ids: &[u32]);

@@ -359,6 +359,34 @@ KERNEL WG(256) void m_embed_k4(EmbedArgs a) {
 #pragma unroll
         for (int i = 0; i < 32; ++i) a.h[(i64)t * WIDE + l * 32 + i] = v[i] * k;
 }
+// Tokens from the Q6_K table in RAM, normed unless `plain`.
+KERNEL WG(256) void m_embed_k6(EmbedArgs a) {
+    LDS f32 r[8];
+    const int t = gid(), l = tid();
+    f32 v[32];
+#pragma unroll
+    for (int i = 0; i < 32; ++i) v[i] = 0;
+    if (l < LANES) {
+        const int sup = l >> 3, c = l & 7;
+        const u8* b = a.table + (i64)a.ids[t] * (WIDE / 256 * 210) + sup * 210;
+        const f32 d = (f32) * (const f16*)(b + 208);
+        const int part = c >> 2, sh4 = (c >> 1 & 1) * 4, sh2 = (c & 3) * 2;
+        const u8* qlp = b + part * 64 + (c & 1) * 32;
+        const u8* qhp = b + 128 + part * 32;
+        const u8* scp = b + 192 + c * 2;
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            const int q = (qlp[j] >> sh4 & 15) | ((qhp[j] >> sh2 & 3) << 4);
+            const f32 s = (f32)(i32)(i8)scp[j >> 4];
+            v[j] = d * s * (f32)(q - 32);
+        }
+    }
+    f32 k = rsqrt(mean_square(r, [&](int i) { return v[i]; }) + 1e-5f);
+    if (a.plain) k = 1;
+    if (l < LANES)
+#pragma unroll
+        for (int i = 0; i < 32; ++i) a.h[(i64)t * WIDE + l * 32 + i] = v[i] * k;
+}
 // Block sums of up to 16 f16 rows: what the K4T decode kernels need for the low part of Q4_K weights.
 struct SumsArgs { const f16* x; f32* sx; i32 K; };
 KERNEL WG(256) void m_sums(SumsArgs a) {

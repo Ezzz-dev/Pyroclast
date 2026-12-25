@@ -1,7 +1,7 @@
 // OpenAI chat messages -> the prompt of Qwen3.8-Flash-Next. Its tokens and the form of its tool calls are Qwen4's; the layout around them
 // follows the chat template in its GGUF file. The text of a message never becomes a control token.
 use crate::json::J;
-use crate::prompt::{meaning_of, role, Look, Memory, Out, Prompt, Start, PICTURE};
+use crate::prompt::{meaning_of, preserve_thinking, role, Look, Memory, Out, Prompt, Start, PICTURE};
 use crate::qwen4::chat::{begin, text, tools};
 use crate::tok::{qwen::*, Tokenizer};
 
@@ -33,6 +33,7 @@ fn content(o: &mut Out, m: &J) -> Result<(), String> {
 pub fn build(body: &J, tk: &Tokenizer, memory: &Memory, look: Option<Look>) -> Result<Prompt, String> {
     let msgs = body.get("messages").ok_or("'messages' is missing")?.arr();
     if msgs.is_empty() { return Err("'messages' is empty".into()); }
+    let keep = preserve_thinking(body) != Some(false);
     let mut o = Out { tk, ids: vec![], buf: String::new(), look, pictures: vec![] };
     let effort = effort(body)?;
     let choice = body.get("tool_choice");
@@ -77,11 +78,12 @@ pub fn build(body: &J, tk: &Tokenizer, memory: &Memory, look: Option<Look>) -> R
             "assistant" => {
                 open = i + 1 == msgs.len() && m.get("prefix").is_some_and(|p| p.is_true());
                 o.open("assistant");
-                match meaning_of(m).filter(|_| !open).and_then(|k| memory.get(&k)) {
+                match meaning_of(m).filter(|_| !open && keep).and_then(|k| memory.get(&k)) {
                     Some(ids) => { o.flush(); o.ids.extend(ids); } // its own words, thoughts included
                     None => {
+                        let thoughts = if keep { m.get("reasoning_content").or(m.get("reasoning")).and_then(|t| t.str()).unwrap_or("") } else { "" };
                         o.special(THINK);
-                        o.text(&format!("\n{}\n", m.get("reasoning_content").or(m.get("reasoning")).and_then(|t| t.str()).unwrap_or("").trim()));
+                        o.text(&format!("\n{}\n", thoughts.trim()));
                         o.special(THINK_END);
                         let said = text(m)?;
                         let said = said.trim();

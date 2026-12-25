@@ -66,7 +66,7 @@ const SPLIT: usize = 8; // DSPLIT in kernels/dflash.h
 #[repr(C, align(64))] struct Out { seq: AtomicU32, token: u32, overflow: u32, max_logit: f32 }
 
 macro_rules! kernels { ($($n:ident)*) => { struct Kernels { $($n: Kernel,)* } impl Kernels { fn new(m: &Module) -> Kernels { Kernels { $($n: m.get(stringify!($n)),)* } } } } }
-kernels! { d_mul_q8 d_mul_k4 d_mul_k6 d_head d_head_k4 d_ffn1 p_mul_q8 p_mul_k4 p_mul_k6 p_ffn1 p_mul_q8_tall p_mul_k4_tall p_mul_k6_tall p_ffn1_tall d_mix d_mix_ffn d_mix8 d_mix8_ffn p_mix p_mix_ffn m_embed_bf16 p_turn p_attn p_sum m_embed m_embed_k4 m_sums m_turn a_prep a_flash a_sum a_long a_long_sum m_move t_hist t_pick t_count t_emit s_adjust s_max s_gum s_sum s_pick f_mul f_mul_wide f_ffn f_mul_k4 f_mul_wide_k4 f_ffn_k4 f_head f_head_k4 f_mul_bf16 f_conv f_turn f_prep f_attn f_join f_top f_pick f_score f_score_bf16 d_flag v_put }
+kernels! { d_mul_q8 d_mul_k4 d_mul_k6 d_head d_head_k4 d_ffn1 p_mul_q8 p_mul_k4 p_mul_k6 p_ffn1 p_mul_q8_tall p_mul_k4_tall p_mul_k6_tall p_ffn1_tall d_mix d_mix_ffn d_mix8 d_mix8_ffn p_mix p_mix_ffn m_embed_bf16 p_turn p_attn p_sum m_embed m_embed_k4 m_embed_k6 m_sums m_turn a_prep a_flash a_sum a_long a_long_sum m_move t_hist t_pick t_count t_emit s_adjust s_max s_gum s_sum s_pick f_mul f_mul_wide f_ffn f_mul_k4 f_mul_wide_k4 f_ffn_k4 f_head f_head_k4 f_mul_bf16 f_conv f_turn f_prep f_attn f_join f_top f_pick f_score f_score_bf16 d_flag v_put }
 
 /// No branches: every token follows the one before it.
 const LINE: Tree = Tree { way: [0; WIDEST], depth: [0; WIDEST], on: 0, pad: 0 };
@@ -242,7 +242,7 @@ impl Engine {
     fn sums(&self, x: Ptr, k: usize, n: usize) { self.main.launch(self.k.m_sums, (n as u32, 1), 256, &Sums { x, sx: self.sc.sx, k: k as i32 }); }
     /// Tokens from the RAM table, in the format the model file has.
     fn embed(&self, ids: Ptr, h: Ptr, plain: i32, n: usize) {
-        let k = match self.m.table_ty { crate::gguf::Q4_K => self.k.m_embed_k4, crate::gguf::BF16 => self.k.m_embed_bf16, _ => self.k.m_embed };
+        let k = match self.m.table_ty { crate::gguf::Q4_K => self.k.m_embed_k4, crate::gguf::BF16 => self.k.m_embed_bf16, crate::gguf::Q6_K => self.k.m_embed_k6, _ => self.k.m_embed };
         self.main.launch(k, (n as u32, 1), 256, &Embed { table: self.m.table, ids, h, plain });
     }
     /// Tall groups for a prompt's products? Only on the chip they were measured on (RX 7900). For mixed formats they are 9% slower.
@@ -808,13 +808,15 @@ impl Engine {
     }
 
     // ------------------------------------------------------------ reading
-    fn prepare(&mut self, ids: &[u32]) -> (usize, usize) {
+    pub fn prepare(&mut self, ids: &[u32]) -> (usize, usize) { self.prepare_impl(ids, None) }
+    pub fn prepare_with_progress(&mut self, ids: &[u32], progress: &mut dyn FnMut(usize, usize)) -> (usize, usize) { self.prepare_impl(ids, Some(progress)) }
+    fn prepare_impl(&mut self, ids: &[u32], progress: Option<&mut dyn FnMut(usize, usize)>) -> (usize, usize) {
         let want = (ids.len() - 1).min(self.ctx - WIDEST);
         let same = self.tokens.iter().zip(ids).take_while(|(a, b)| a == b).count().min(want);
         if self.tokens.len() > same { self.back_to(same); }
         let reused = self.tokens.len();
         for (at, p) in self.pictures.clone() { if at < want && at + p.tokens() > reused && p.seen().is_none() && !self.cancel.load(Relaxed) { self.read_picture(&p); } }
-        self.prefill(&ids[reused..want], None);
+        self.prefill_with(&ids[reused..want], None, progress);
         self.splits.clear();
         self.mark(false);
         (reused, want - reused)
@@ -996,21 +998,28 @@ impl Engine {
         self.marks.push(Checkpoint { pos, buf, base, seen });
     }
     /// Reads tokens in chunks; `logits` also gets the logits of every position from the given one on (for checks; slow).
-    fn prefill(&mut self, ids: &[u32], mut logits: Option<(usize, &mut dyn FnMut(&[f32]))>) {
+    fn prefill(&mut self, ids: &[u32], logits: Option<(usize, &mut dyn FnMut(&[f32]))>) { self.prefill_with(ids, logits, None) }
+    fn prefill_with(&mut self, ids: &[u32], mut logits: Option<(usize, &mut dyn FnMut(&[f32]))>, mut progress: Option<&mut dyn FnMut(usize, usize)>) {
         let t0 = Instant::now();
-        let (mut at, mut sent) = (0, 0usize);
+        let (mut at, mut sent, mut completed) = (0, 0usize, 0usize);
+        let mut queued = [0usize; 2];
         while at < ids.len() && !self.cancel.load(Relaxed) {
             let (now, end) = (self.tokens.len(), self.tokens.len() + ids.len() - at);
             // a chunk also ends where a checkpoint is wanted
             let split = self.splits.iter().copied().filter(|&s| s >= now + 256 && s < end).min().map(|s| s - now);
             let t = (ids.len() - at).min(self.opt.chunk).min(split.unwrap_or(usize::MAX));
-            if sent >= 2 { self.ev[sent % 2].wait(); } // at most two chunks ahead of the GPU, so that a cancelled prompt ends soon
+            if sent >= 2 {
+                self.ev[sent % 2].wait(); // at most two chunks ahead of the GPU, so that a cancelled prompt ends soon
+                completed += queued[sent % 2];
+                if let Some(f) = progress.as_mut() { f(completed, ids.len()); }
+            }
             let place = unsafe { self.h_ids.add(now) };
             for (i, &id) in ids[at..at + t].iter().enumerate() { unsafe { *place.add(i) = word(id) }; }
             self.graph(p(place), now, t, true, logits.is_none());
             // the draft model needs the last WINDOW tokens before the end, or before a checkpoint
             if logits.is_none() { let from = split.map_or(end, |s| now + s).saturating_sub(WINDOW).clamp(now, now + t); self.remember(from - now, from, now + t - from); }
             self.main.record(self.ev[sent % 2]);
+            queued[sent % 2] = t;
             sent += 1;
             self.wrote(now, t);
             if let Some((from, f)) = logits.as_mut().filter(|l| l.0 < at + t) {
@@ -1028,12 +1037,14 @@ impl Engine {
             else if logits.is_none() && rest >= 64 && (rest < self.opt.chunk + 64 || (now + t) / 8192 > now / 8192) { self.mark(rest < self.opt.chunk + 64 && ids.len() >= 4096); } // the end of a long document is worth keeping
         }
         self.main.sync();
+        if let Some(f) = progress.as_mut() { f(at, ids.len()); }
         self.times[5] += t0.elapsed().as_secs_f64();
     }
 }
 
 impl crate::run::Engine for Engine {
     fn prepare(&mut self, ids: &[u32]) -> (usize, usize) { Engine::prepare(self, ids) }
+    fn prepare_with_progress(&mut self, ids: &[u32], progress: &mut dyn FnMut(usize, usize)) -> (usize, usize) { Engine::prepare_with_progress(self, ids, progress) }
     fn generate(&mut self, first: u32, max: usize, sp: &Sampling, rules: Option<&mut Rules>, f: &mut dyn FnMut(u32) -> bool) { Engine::generate(self, first, max, sp, rules, f) }
     fn feed(&mut self, ids: &[u32], n: usize, logits: Option<&mut dyn FnMut(&[f32])>) { Engine::feed(self, ids, n, logits) }
     fn prefill(&mut self, ids: &[u32]) { Engine::prefill(self, ids, None) }

@@ -162,6 +162,7 @@ code 503 and `"status":"loading"`; chat requests wait until it is ready.
 | `temperature`, `top_p`, `min_p`, `top_k`, `seed` | choosing words |
 | `max_tokens`, `stop` | ending an answer |
 | `reasoning_effort` | `none`, `low`, `high`, `max` |
+| `preserve_thinking` | boolean, top-level or inside `chat_template_kwargs`: keep or drop reasoning from earlier assistant messages in the prompt. Omitted: NemoChonk, Qwen4, Muse Glimmer and Flash keep it; DeepSeek keeps it only for tool chats and the current turn |
 | `reasoning_budget_tokens` | ends the model's thoughts after so many tokens, so that `max_tokens` leaves room for the answer. 0 = no thoughts, -1 = no limit. A thought cut short can make the answer worse. `thinking_budget_tokens` means the same. Not for Muse Glimmer |
 | `tools`, `tool_choice` | function calls |
 | `response_format` | `json_object` or `json_schema`. The model does not see the schema, so describe what you want in the prompt. Refused with error 400: `not`, `patternProperties`, `uniqueItems`, `contains`, `multipleOf`, `if`. `oneOf` counts as `anyOf`. |

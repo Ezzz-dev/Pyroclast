@@ -228,7 +228,7 @@ impl Model {
         let head = [("output.weight".to_string(), VOCAB)];
         let head = if plain { l.mat(&head, false, H, &[Q8_0, Q4_K])? } else { l.mix(&head, H)? };
         let t = g.tensor("token_embd.weight")?;
-        if !matches!(t.ty, Q8_0 | Q4_K | BF16) || t.count() != VOCAB * H { return Err(format!("token_embd.weight: numbers of type {} are not supported here: Q8_0, Q4_K and BF16 are", t.ty)); }
+        if !matches!(t.ty, Q8_0 | Q4_K | Q6_K | BF16) || t.count() != VOCAB * H { return Err(format!("token_embd.weight: numbers of type {} are not supported here: Q8_0, Q4_K, Q6_K and BF16 are", t.ty)); }
         let table_bytes = t.bytes_of(VOCAB * H).next_multiple_of(4096);
         let (host, table) = mem::gpu_host(table_bytes)?;
 

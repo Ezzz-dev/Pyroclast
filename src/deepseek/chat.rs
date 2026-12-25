@@ -1,7 +1,7 @@
 // OpenAI chat messages -> DeepSeek V4.1's prompt, and its tool calls -> JSON. The layout follows the chat template in the GGUF file; the
 // text of a message never becomes a control token.
 use crate::json::J;
-use crate::prompt::{meaning_of, role, url, Look, Memory, Out, Prompt, Start, PICTURE};
+use crate::prompt::{meaning_of, preserve_thinking, role, url, Look, Memory, Out, Prompt, Start, PICTURE};
 use crate::qwen4::chat::{kinds, value};
 use crate::tok::{deepseek::*, Tokenizer};
 
@@ -118,9 +118,14 @@ pub fn build(body: &J, tk: &Tokenizer, memory: &Memory, look: Option<Look>) -> R
     }
     if let Some(f) = form { o.text(&format!("\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n{}", f.python())); }
 
-    // Thoughts from before the last question are left out, unless there are tools.
+    // Thoughts from before the last question are left out, unless there are tools or preserve_thinking is true.
     let last = msgs.iter().rposition(|m| matches!(role(m), "user" | "system")).unwrap_or(0);
-    let keep = |i: usize| effort.is_some() && (!tools.is_empty() || i > last);
+    let preserve = preserve_thinking(body);
+    let keep = |i: usize| match preserve {
+        Some(true) => effort.is_some(),
+        Some(false) => false,
+        None => effort.is_some() && (!tools.is_empty() || i > last),
+    };
     let mut base = 0;
     let mut open = false; // the last message is an answer to be continued
     let mut i = system as usize;
