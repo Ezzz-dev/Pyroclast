@@ -34,6 +34,13 @@ pub fn meaning<'a>(think: &str, text: &str, calls: impl Iterator<Item = (&'a str
     for (name, args) in calls { k += &format!("\u{1}{name}\u{2}{}", J::parse(&args).map_or(args, |j| j.sorted().python())); }
     k
 }
+/// Whether reasoning from earlier assistant messages stays in the prompt. Accepted as a top-level request field or in
+/// `chat_template_kwargs`; None keeps each model's default (most keep it, DeepSeek keeps only tool turns and the current turn).
+pub fn preserve_thinking(body: &J) -> Option<bool> {
+    let v = body.get("preserve_thinking").or_else(|| body.get("chat_template_kwargs").and_then(|k| k.get("preserve_thinking")));
+    match v { Some(J::Bool(b)) => Some(*b), _ => None }
+}
+
 pub fn meaning_of(m: &J) -> Option<String> {
     let text = match m.get("content") { None => String::new(), Some(J::Str(s)) => s.clone(), Some(J::Arr(p)) if p.len() == 1 && p[0].get("type").and_then(|t| t.str()) == Some("text") => p[0].get("text")?.str()?.into(), _ => return None };
     let calls: Vec<(&str, String)> = m.get("tool_calls").map_or(&[][..], |c| c.arr()).iter().map(|c| {
@@ -60,7 +67,7 @@ pub fn url(p: &J) -> Option<&str> {
 }
 
 /// Appends a message's text. `text`: whether text of the same block stands before it.
-fn content(m: &J, text: &mut bool, o: &mut Out) -> Result<(), String> {
+fn content(m: &J, text: &mut bool, o: &mut Out, keep: bool) -> Result<(), String> {
     let mut sep = if *text { "\n\n" } else { "" };
     match m.get("content") {
         None => {}
@@ -85,10 +92,12 @@ fn content(m: &J, text: &mut bool, o: &mut Out) -> Result<(), String> {
                     }
                 },
                 "thinking" | "reasoning" => {
-                    o.special(tok::THINK);
-                    o.text(p.get("thinking").or(p.get("text")).and_then(|t| t.str()).unwrap_or(""));
-                    o.special(tok::THINK_END);
-                    (sep, *text) = ("", false);
+                    if keep {
+                        o.special(tok::THINK);
+                        o.text(p.get("thinking").or(p.get("text")).and_then(|t| t.str()).unwrap_or(""));
+                        o.special(tok::THINK_END);
+                        (sep, *text) = ("", false);
+                    }
                     ""
                 }
                 _ => return Err(format!("content of type '{kind}' is not supported")),
@@ -109,6 +118,7 @@ pub fn build(body: &J, tk: &Tokenizer, memory: &Memory, look: Option<Look>) -> R
     let mut base = 0;
     let msgs = body.get("messages").ok_or("'messages' is missing")?.arr();
     if msgs.is_empty() { return Err("'messages' is empty".into()); }
+    let keep = preserve_thinking(body) != Some(false);
     let mut o = Out { tk, ids: vec![], buf: String::new(), look, pictures: vec![] };
     // none | low | high | max are the model's own levels; the others are OpenAI's names
     let effort = body.get("reasoning_effort").or_else(|| body.get("reasoning").and_then(|r| r.get("effort"))).and_then(|e| e.str()).unwrap_or("low");
@@ -132,7 +142,7 @@ pub fn build(body: &J, tk: &Tokenizer, memory: &Memory, look: Option<Look>) -> R
         let last = i + 1 == msgs.len() || role(&msgs[i + 1]) != r;
         if first || r == "system" { text = false; }
         match r {
-            "system" => { o.special(tok::SYS); content(m, &mut text, &mut o)?; o.special(tok::SYS_END); }
+            "system" => { o.special(tok::SYS); content(m, &mut text, &mut o, keep)?; o.special(tok::SYS_END); }
             "user" => {
                 if !settings {
                     settings = true;
@@ -141,23 +151,25 @@ pub fn build(body: &J, tk: &Tokenizer, memory: &Memory, look: Option<Look>) -> R
                 }
                 if base == 0 { o.flush(); base = o.ids.len(); }
                 if first { o.special(tok::INST); }
-                content(m, &mut text, &mut o)?;
+                content(m, &mut text, &mut o, keep)?;
                 if last { o.special(tok::INST_END); }
             }
             "assistant" => {
                 let prefix = m.get("prefix").is_some_and(|p| p.is_true());
-                if let Some(ids) = Some(m).filter(|_| first && last && !prefix).and_then(meaning_of).and_then(|k| memory.known.get(&k)) {
+                if let Some(ids) = Some(m).filter(|_| first && last && !prefix && keep).and_then(meaning_of).and_then(|k| memory.known.get(&k)) {
                     o.flush();
                     o.ids.extend(ids);
                     o.special(tok::EOS);
                     calls = m.get("tool_calls").map_or(&[][..], |c| c.arr()).iter().collect();
                     continue;
                 }
-                if let Some(t) = m.get("reasoning_content").or(m.get("reasoning")).and_then(|t| t.str()).filter(|t| !t.is_empty()) {
-                    o.special(tok::THINK); o.text(t); o.special(tok::THINK_END);
-                    text = false;
+                if keep {
+                    if let Some(t) = m.get("reasoning_content").or(m.get("reasoning")).and_then(|t| t.str()).filter(|t| !t.is_empty()) {
+                        o.special(tok::THINK); o.text(t); o.special(tok::THINK_END);
+                        text = false;
+                    }
                 }
-                content(m, &mut text, &mut o)?;
+                content(m, &mut text, &mut o, keep)?;
                 if first { calls.clear(); }
                 calls.extend(m.get("tool_calls").map_or(&[][..], |c| c.arr()));
                 if last {
@@ -179,7 +191,7 @@ pub fn build(body: &J, tk: &Tokenizer, memory: &Memory, look: Option<Look>) -> R
                     let order: Vec<String> = calls.iter().filter_map(|c| c.get("id").and_then(|i| i.str()).map(|s| s.to_string())).filter(|s| !s.is_empty()).collect();
                     let known = |m: &J| order.contains(&id(m));
                     let sorted: Vec<&J> = order.iter().flat_map(|c| results.iter().copied().filter(|m| id(m) == *c).collect::<Vec<_>>()).chain(results.iter().copied().filter(|m| !known(m))).collect();
-                    for m in sorted { o.special(tok::RESULTS); content(m, &mut false, &mut o)?; o.special(tok::RESULTS_END); }
+                    for m in sorted { o.special(tok::RESULTS); content(m, &mut false, &mut o, keep)?; o.special(tok::RESULTS_END); }
                     results.clear();
                     calls.clear();
                 }
@@ -463,6 +475,12 @@ mod tests {
         (out, true)
     }
     const T: u32 = 5000;
+    #[test] fn preserve_thinking_flag() {
+        let p = |s: &str| preserve_thinking(&J::parse(s).unwrap());
+        assert_eq!(p("{}"), None);
+        assert_eq!(p(r#"{"preserve_thinking":true}"#), Some(true));
+        assert_eq!(p(r#"{"chat_template_kwargs":{"preserve_thinking":false}}"#), Some(false));
+    }
     #[test] fn calls_and_thoughts() {
         let mut a = Answer::new(&Start::Text, vec![], false, vec![]);
         let (p, go) = run(&mut a, &[(tok::THINK, b""), (T, b"hm"), (tok::THINK_END, b""), (T, b"Ok."), (tok::CALLS, b""), (T, b"re"), (T, b"ad"), (tok::ARGS, b""), (T, b"{\"a\":"), (T, b" 1}"),

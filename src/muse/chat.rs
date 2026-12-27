@@ -5,7 +5,7 @@
 // An answer is a row of messages, each with a recipient: "to=self" are thoughts, "to=commentary" is said between tool calls, "to=user"
 // is the answer, and any other name is the tool that is called.
 use crate::json::J;
-use crate::prompt::{meaning_of, role, url, Look, Memory, Out, Prompt, Start, PICTURE};
+use crate::prompt::{meaning_of, preserve_thinking, role, url, Look, Memory, Out, Prompt, Start, PICTURE};
 use crate::qwen4::chat::{kinds, value};
 use crate::tok::{muse::*, Tokenizer};
 
@@ -141,6 +141,7 @@ pub fn begin(name: &str) -> String { format!("<atem:function_calls>\n<atem:invok
 pub fn build(body: &J, tk: &Tokenizer, memory: &Memory, date: &str, look: Option<Look>) -> Result<Prompt, String> {
     let msgs = body.get("messages").ok_or("'messages' is missing")?.arr();
     if msgs.is_empty() { return Err("'messages' is empty".into()); }
+    let keep = preserve_thinking(body) != Some(false);
     let mut o = Out { tk, ids: vec![], buf: String::new(), look, pictures: vec![] };
     let strength = strength(body)?;
     let choice = body.get("tool_choice");
@@ -191,7 +192,7 @@ pub fn build(body: &J, tk: &Tokenizer, memory: &Memory, date: &str, look: Option
                 names.extend(calls.iter().filter_map(|c| Some((c.get("id")?.str()?, c.get("function").unwrap_or(c).get("name")?.str()?))));
                 open = i + 1 == msgs.len() && m.get("prefix").is_some_and(|p| p.is_true());
                 // its own words, thoughts included
-                if let Some(ids) = meaning_of(m).filter(|_| !open).and_then(|k| memory.get(&k)) {
+                if let Some(ids) = meaning_of(m).filter(|_| !open && keep).and_then(|k| memory.get(&k)) {
                     o.special(START);
                     o.text("assistant");
                     o.flush();
@@ -200,7 +201,7 @@ pub fn build(body: &J, tk: &Tokenizer, memory: &Memory, date: &str, look: Option
                     i += 1;
                     continue;
                 }
-                let thoughts = m.get("reasoning_content").or(m.get("reasoning")).and_then(|t| t.str()).unwrap_or("");
+                let thoughts = if keep { m.get("reasoning_content").or(m.get("reasoning")).and_then(|t| t.str()).unwrap_or("") } else { "" };
                 if !thoughts.is_empty() { o.head("assistant to=self"); o.text(thoughts); o.special(END_OF_MESSAGE); }
                 let said = text(m)?;
                 if !calls.is_empty() {

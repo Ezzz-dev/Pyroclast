@@ -112,6 +112,26 @@ enum Event { Piece(Piece), Progress(Progress), Done(Report), Failed(String) }
 fn send_progress(to: &Sender<Event>, total: usize, time_ms: f64, cache: usize, processed: usize) {
     let _ = to.send(Event::Progress(Progress { total, cache, processed: processed.min(total), time_ms }));
 }
+/// Also show prompt progress live on the console (for prompts larger than 2048 tokens).
+fn console_progress(mut inner: ProgressCallback, total: usize) -> (ProgressCallback, Arc<AtomicBool>) {
+    let shown = Arc::new(AtomicBool::new(false));
+    let flag = shown.clone();
+    let started = Instant::now();
+    let mut base: Option<usize> = None;
+    let cb: ProgressCallback = Box::new(move |c, processed, sure| {
+        inner(c, processed, sure);
+        let base = *base.get_or_insert(c);
+        let new_total = total.saturating_sub(base);
+        let done = processed.min(total).saturating_sub(base);
+        if new_total > 2048 {
+            flag.store(true, Relaxed);
+            let secs = started.elapsed().as_secs_f64().max(1e-9);
+            print!("\r{} prefilling {done}/{new_total} tokens ({:.0}%) at {:.1} tok/s", clock(), 100.0 * done as f64 / new_total as f64, done as f64 / secs);
+            let _ = std::io::stdout().flush();
+        }
+    });
+    (cb, shown)
+}
 /// Those who asked for it hear of a prompt no more often than this.
 const NEWS: std::time::Duration = std::time::Duration::from_millis(100);
 /// Follows a prompt for /stats, and for the client if it wants that (`to`). `before`: milliseconds its earlier portions took.
@@ -202,9 +222,11 @@ impl Server {
             let swapped = e.switch_to(&job.ids);
             // what the answer may copy is made ready meanwhile, so that it does not hold up the first word
             self.shared.takes(0, job.ids.len());
-            e.set_progress(Some(progress_callback(self.shared.clone(), 0, job.return_progress.then(|| job.to.clone()), job.ids.len(), None, 0.0, t)));
+            let (cb, shown) = console_progress(progress_callback(self.shared.clone(), 0, job.return_progress.then(|| job.to.clone()), job.ids.len(), None, 0.0, t), job.ids.len());
+            e.set_progress(Some(cb));
             let ((cached, _), texts) = std::thread::scope(|s| { let texts = s.spawn(|| sources.of(&tk, &job.ids)); (e.prepare(&job.ids), texts.join().unwrap_or_default()) });
             e.set_progress(None);
+            if shown.load(Relaxed) { println!(); }
             self.shared.lanes[0].doing.store(IDLE, SeqCst); // with one slot this only says whether a prompt is being read
             e.sources(texts);
             let read_ms = t.elapsed().as_secs_f64() * 1000.0;
