@@ -1231,8 +1231,8 @@ th:last-child, td:last-child { padding-right: 0; }
 .option-info { min-width: 0; }
 .option label { display: block; color: var(--name); font-weight: 500; font-size: 14px; }
 .option p { margin-top: 3px; font-size: 13.5px; color: var(--muted-foreground); text-wrap: pretty; }
-.option select { width: 100%; background-color: var(--muted); }
-.option select.set { border-color: var(--ember); background-color: var(--muted); }
+.option select, .option input { width: 100%; background-color: var(--muted); }
+.option select.set, .option input.set { border-color: var(--ember); background-color: var(--muted); }
 #set-text:empty { display: none; }
 #options { margin-top: 0; }
 #save-row.sticky {

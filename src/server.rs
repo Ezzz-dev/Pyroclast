@@ -557,7 +557,7 @@ pub fn read_request(r: &mut BufReader<TcpStream>) -> std::io::Result<Result<Requ
     Ok(Ok(q))
 }
 /// A host without scheme and port, in small letters.
-fn bare(s: &str) -> String {
+pub fn bare(s: &str) -> String {
     let h = s.strip_prefix("http://").or(s.strip_prefix("https://")).unwrap_or(s);
     (if h.starts_with('[') { h.split_inclusive(']').next().unwrap_or("") } else { h.split(':').next().unwrap_or("") }).to_ascii_lowercase()
 }
@@ -578,7 +578,7 @@ fn welcome(host: &str, origin: Option<&str>, hosts: &[String], https_host: Optio
             _ => return Ok(()),
         }
     };
-    Err(format!("only programs on this PC may use this server; if '{who}' is a proxy of yours, start Pyroclast with --hosts {who}"))
+    Err(format!("only programs on this PC may use this server; if '{who}' is a proxy of yours, write its name on the Settings page or start Pyroclast with --hosts {who}"))
 }
 pub fn reason(code: u16) -> &'static str { match code { 200 => "OK", 204 => "No Content", 400 => "Bad Request", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 411 => "Length Required", 413 => "Content Too Large", 501 => "Not Implemented", 507 => "Insufficient Storage", 503 => "Service Unavailable", _ => "Error" } }
 fn cors(q: Option<&Request>) -> String {

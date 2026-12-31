@@ -19,7 +19,7 @@ MODELS = {"nemochonk": "NemoChonk Nano 95B MXFP4_MOE", "qwen4": "Qwen4 35B-A3B U
           "muse": "Muse Glimmer 1.5 30B Q4_K_M", "muse-int4": "Muse Glimmer 1.5 30B INT4", "muse-3bit": "Muse Glimmer 1.5 30B GSQ-RCO IQ3_XXS",
           "flash-next": "Qwen3.8-Flash-Next UD-Q4_K_XL", "deepseek": "DeepSeek V4.1 Flash 1214 GSQ-RCO IQ2_XXS",
           "gemma-31b-qat": "Gemma 4 31B QAT UD-Q4_K_XL", "gemma-31b": "Gemma 4 31B Q4_K_S", "gemma-26b-qat": "Gemma 4 26B-A4B QAT UD-Q4_K_XL", "gemma-26b": "Gemma 4 26B-A4B UD-Q4_K_M", "gemma-26b-8bit": "Gemma 4 26B-A4B UD-Q8_K_XL"}
-KNOWN = ("ctx", "kv-spill", "kv-window", "kv", "reserve", "card", "ram", "table", "ssd", "learn", "park", "eyes", "draft", "guess", "swaps", "belt", "chunk", "prefill-cpu-cost", "threads", "slots", "turns", "keep-chats", "lan", "picture-tokens", "temp", "top-p")
+KNOWN = ("ctx", "kv-spill", "kv-window", "kv", "reserve", "card", "ram", "table", "ssd", "learn", "park", "eyes", "draft", "guess", "swaps", "belt", "chunk", "prefill-cpu-cost", "threads", "slots", "turns", "keep-chats", "lan", "picture-tokens", "temp", "top-p", "hosts")
 # The options that may come from settings.json are those above. The command line is not limited to them.
 # A restart may come from another terminal, which may not have these. So they are kept from the start before.
 KEPT = re.compile(r"(PYROCLAST_(?!PAGE)|HSA_|HIP_|ROCR_|GPU_|AMD_)\w+|LD_LIBRARY_PATH|PYTHONPATH")
@@ -56,7 +56,7 @@ def chosen(name, given):
     have = {x.split("=")[0] for x in given}
     try:
         with open(os.path.join(ROOT, "settings.json"), encoding="utf-8-sig") as f: mine = json.load(f).get(name) or {}
-        return [x for o, v in mine.items() if o in KNOWN and "--" + o not in have and re.fullmatch(r"[\w.]+", str(v)) and (o != "kv-window" or mine.get("kv-spill")) for x in ("--" + o, str(v))]
+        return [x for o, v in mine.items() if o in KNOWN and "--" + o not in have and re.fullmatch(r"\w[\w.-]*(,\w[\w.-]*)*" if o == "hosts" else r"[\w.]+", str(v)) and (o != "kv-window" or mine.get("kv-spill")) for x in ("--" + o, str(v))]
     except FileNotFoundError: return []
     except (OSError, ValueError, AttributeError): say(name, "settings.json cannot be read and is ignored"); return []
 

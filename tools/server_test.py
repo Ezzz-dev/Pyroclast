@@ -1,5 +1,5 @@
 """Tests a running Pyroclast server from outside, the way opencode uses it. Prints one line per check."""
-import base64, http.client, json, socket, struct, sys, threading, time, urllib.error, urllib.parse, urllib.request, zlib
+import base64, http.client, json, re, socket, struct, sys, threading, time, urllib.error, urllib.parse, urllib.request, zlib
 
 B = "http://127.0.0.1:8083"
 bad = 0
@@ -332,15 +332,24 @@ check("context grows while writing", s["text"].split() == [str(i) for i in range
 
 # two conversations in turns: each must continue from its own state with exactly the text it would have had alone
 doc = lambda k: f"Notes of group {k}.\n" + "".join(f"Item {i}: code {k}{i * 7919 % 10007}, owner {['Ana', 'Bo', 'Cy', 'Di'][i * k % 4]}.\n" for i in range(700))
-ask = lambda k, q: {"messages": [u(doc(k) + q)], "temperature": 0, "max_tokens": 300}
+# DeepSeek can need over 300 tokens for its reasoning and the eleven codes and owners.
+ask = lambda k, q: {"messages": [u(doc(k) + q)], "temperature": 0, "max_tokens": 512 if arch == "deepseek" else 300}
 def turn(k, before): return {**ask(k, "Who owns item 5?"), "messages": [u(doc(k) + "Who owns item 5?"), {"role": "assistant", "content": before["text"], "reasoning_content": before["think"]}, u("And what is the code of item 650? Then list the codes and owners of items 640 to 649.")]}
 a1 = stream(ask(1, "Who owns item 5?")); alone = stream(turn(1, a1)) # this one never left the engine
 b1 = stream(ask(2, "Who owns item 5?")); a2 = stream(turn(1, a1)); b2 = stream(turn(2, b1))
 ca, cb = (x["usage"]["prompt_tokens_details"]["cached_tokens"] for x in (a2, b2))
 check("switching between two long chats keeps both", min(ca, cb) > 0.98 * a2['usage']['prompt_tokens'], f"reused {ca} and {cb} of {a2['usage']['prompt_tokens']} tokens, ready in {a2['timings']['prompt_ms']:.0f} ms")
-# DeepSeek often finds two words equally likely; which one wins then depends on where its experts lie, so only the facts have to agree
-facts = lambda a: all(f"1{i * 7919 % 10007}" in a["text"].replace(",", "") for i in range(640, 651))
-check("same text after a switch as without one", (a2["text"], a2["think"]) == (alone["text"], alone["think"]) or arch == "deepseek" and facts(a2) and facts(alone), f"{a2['usage']['completion_tokens']} tokens: " + a2["text"][:90].replace("\n", " "))
+if arch == "deepseek":
+    # Where the experts lie can break a tie between words. Check the facts even for identical
+    # replies, since both can be cut off at the same place. Code 19 must be a whole number.
+    expected = {f"1{i * 7919 % 10007}" for i in range(640, 651)}
+    def missing(a):
+        return expected - {n.replace(",", "") for n in re.findall(r"\d+(?:,\d{3}(?!\d))*", a["text"])}
+    replies = (alone, a2)
+    check("all codes before and after a switch", all(a["finish"] == "stop" and not missing(a) for a in replies),
+          str([(a["finish"], sorted(missing(a))) for a in replies]))
+else:
+    check("same text after a switch as without one", (a2["text"], a2["think"]) == (alone["text"], alone["think"]), f"{a2['usage']['completion_tokens']} tokens: " + a2["text"][:90].replace("\n", " "))
 want = f"1{650 * 7919 % 10007}"
 check("the restored chat knows its own document", want in a2["text"] + a2["think"], f"code {want}")
 

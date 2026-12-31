@@ -270,6 +270,14 @@ pub fn init(want: Option<usize>) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether reading a prompt may copy busy experts from the staging ring to slots of their own size, inside the card. Only files with experts of
+/// several sizes need that; others swap slot numbers. PYROCLAST_CARD_COPIES=off leaves it out, and the experts come from RAM again: with these copies an
+/// RX 6800 XT under Windows dropped off the PCIe bus within minutes, without them it did not. The cause is not known.
+pub fn card_copies() -> bool { static ON: OnceLock<bool> = OnceLock::new(); *ON.get_or_init(|| copies(std::env::var("PYROCLAST_CARD_COPIES").ok().as_deref())) }
+fn copies(asked: Option<&str>) -> bool { !matches!(asked.map(str::trim), Some("off" | "0")) }
+#[cfg(test)]
+#[test] fn copies_unless_switched_off() { for (asked, want) in [(None, true), (Some(""), true), (Some("on"), true), (Some("off"), false), (Some("0"), false)] { assert_eq!(copies(asked), want, "{asked:?}"); } }
+
 /// Every thread that calls HIP binds the device once.
 pub fn bind_thread() { ck(unsafe { (api().hipSetDevice)(gpu().index) }, "hipSetDevice"); }
 

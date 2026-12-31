@@ -71,6 +71,8 @@ The search looks on Hugging Face for the models that Pyroclast runs and for thei
 The settings are kept in `settings.json` beside `pyroclast.ps1` and `pyroclast.sh`, for each model. They are the [start options](#start-options) below and count for every start from the page, from these scripts and from opencode, but not for
 `pyroclast serve`. Saving them for the running model restarts it, which takes 10 to 30 seconds. If it does not start with the new ones, the ones before come back. Options that open Pyroclast to a network are not among them: that is the switch **LAN access** under **For other programs** on the Setup page, or the command line.
 
+**Names of your proxy** are typed, not chosen: the names under which a proxy on this PC, such as llama-swap, passes requests on, with commas between them. In `settings.json` that is `"hosts": "ai.example.com,my-box"`, without spaces. An address copied from the browser is cut down to its name.
+
 ### Good to know
 
 - **Closing its window stops the model.** The window that `pyroclast ui` runs in belongs to the page, and the model that was started there ends with it. Closing only the browser stops nothing.
@@ -206,7 +208,7 @@ For `pyroclast serve`, `chat` and the other commands. Most of them are also on t
 | `--lan` | off | `on`: other devices in this PC's network can use the model too, **without password or encryption**. The Setup page switches it while the model runs. While it is off, Pyroclast does not listen on the network at all |
 | `--progress` | 0 (off) | print a line in the terminal every so many seconds while a prompt is read and while an answer is written: the speed since the last line and the average. With `--slots`, the lines of an answer carry its slot, and reading is not shown |
 | `--tailscale` | off | `on`: learn this PC's name from Tailscale at the start, so that `tailscale serve --bg 8083`, which you run yourself, can pass requests on. Everyone your tailnet lets in can then use the model |
-| `--hosts` | none | names under which a proxy on this PC, such as llama-swap, is reached, separated by commas. Not needed for `localhost` and plain addresses, except if a web page served by the proxy is to use Pyroclast |
+| `--hosts` | none | names under which a proxy on this PC, such as llama-swap, is reached, separated by commas. Also on the [Settings page](#settings). Not needed for `localhost` and plain addresses, except if a web page served by the proxy is to use Pyroclast |
 | `--kv` | f16 | Not for DeepSeek. Keeps the context's keys and values in fewer bits than 16, so that more tokens fit on the card. Qwen4: `int8`, or `nvfp4` or `q4_0` with 4 bits, for 1.7 or 2.6 times as many tokens. NemoChonk, Muse Glimmer and Gemma 4: `int8`, `k6v4` (keys in 6 bits, values in 4) or `q4_0`, for 1.6, 2.1 or 2.4 times as many with NemoChonk and 1.9, 2.9 or 3.6 times with Muse. **Not exact:** answers can differ from those without it ([Qwen4](MODELS.md#qwen4-files-with-nvfp4-experts), [NemoChonk and Muse](MODELS.md#a-chat-in-fewer-bits)) |
 | `--model` | nemochonk | `nemochonk`, `qwen4` (8-bit), `qwen4-4bit`, `qwen4-3bit`, `qwen4-unbound`, `flash-next`, `deepseek`, `muse`, `muse-int4`, `muse-3bit`, `muse-ora`, `gemma-26b-qat`, `gemma-26b`, `gemma-26b-8bit`, `gemma-31b`, or a model folder or file |
 | `--kv-spill` | 0 (off) | GiB of page-locked RAM for streaming old KV blocks out of VRAM. Not for Qwen3.8-Flash-Next and DeepSeek. Rounded down to whole blocks of the selected `--kv` format: 32 MiB for NemoChonk, 52, 27.6, 17.9 or 14.6 MiB for Muse Glimmer `f16`, `int8`, `k6v4` or `q4_0`, and 90, 51.25 or 32.5 MiB for Qwen4 `f16`, `int8` or 4-bit. Prompt reading stages spilled rows ahead in VRAM; Muse also stages them during writing, while NemoChonk and Qwen4 writing reads them directly over PCIe. Muse writing at 262K tokens is slower than without spill with an 8-block window (INT4: 197.5 tok/s off, 128.2 on; the automatic window reaches 199.9; [measurements](bench-results/2026-12-23-muse-kv-spill/README.md)) |
@@ -234,6 +236,10 @@ Below 1 there is little to gain, and Windows may move parts of the model to RAM,
 RAM. Just start the model again: since 0.6.25 Pyroclast notes such a start, also if the whole PC went down, and locks a quarter less from the next one on, until it works. The note is `page-lock.txt` beside the
 program; delete it to try everything again. To choose yourself, set the environment variable `PYROCLAST_LOCK` to the most GiB to lock, or to 0: `$env:PYROCLAST_LOCK = "0"`.
 On [a PC with graphics inside the processor](https://github.com/AlienTekOrigin/Pyroclast/issues/48) it went away once HIP saw only the card: `$env:HIP_VISIBLE_DEVICES = "1"`. The error message says which number yours has.
+
+**The PC goes down while a prompt is read?** Black screen, fans at full speed, then a restart: on one PC with an RX 6800 XT, Windows and NemoChonk in 2 bits that went away with the environment variable
+`PYROCLAST_CARD_COPIES` set to `off`: `$env:PYROCLAST_CARD_COPIES = "off"`. Reading a prompt then copies no experts from place to place inside the card. Only files with experts of several sizes do that, such as NemoChonk in 2 and
+3 bits; for all others the setting changes nothing. It was as fast there. The cause is not known, so please tell if it helps you too.
 
 **"The model's scores are no numbers any more", or one word again and again?** The graphics card has probably miscalculated. On [one PC](https://github.com/AlienTekOrigin/Pyroclast/issues/135) it was undervolted by 125 mV, and at 50 mV
 the fault was gone. Games can run fine with such settings all the same. Please try the card's standard settings, and run `pyroclast check`: "identical to the last bit" has to say `yes` everywhere.

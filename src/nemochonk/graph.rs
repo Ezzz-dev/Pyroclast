@@ -23,12 +23,14 @@ const WARMED: f32 = 1.0;
 fn touch(_: &Model, _: usize, _: usize, _: usize) { unreachable!() }
 const HINT: usize = 0; // where in a mail the guess at the next layer's experts is; 0: there is none
 const SSD_CHUNK: usize = 8192; // the longest chunk of a prompt if some experts stay on the SSD
+const LONG_CHUNK: usize = 32768; // of a long prompt, if there is room: reads faster
 const MAX_PARTS: usize = 12; // of the staging ring while a prompt is read
 const ABATCH: usize = 128; // prompt tokens per attention batch
 const SEEN: usize = 2048; // pairs the draft head attends to
 use super::experts::PIECES;
 use super::iq::Layout;
-use super::model::{FEW, SHORT, Signs}; // the draft head proposes the most common tokens: the first rows of the output head
+use crate::signs::Signs;
+use super::model::{FEW, SHORT}; // the draft head proposes the most common tokens: the first rows of the output head
 const EXTRA: usize = 4096; // rare words, from row FEW on, that it may propose besides because the chats have shown them; whole groups of `s_max`
 const KV_BLOCK: usize = 8 * KV_POS * 1280;
 /// Bytes of a key and of a value: of one position in one layer. With fewer bits, 32 elements share a scale (kernels/kvq.h).
@@ -91,8 +93,9 @@ const STATE: usize = 32 * (CONV + SSM);
 #[repr(C)] #[derive(Clone, Copy)] struct Planes { s: Signs, x: Ptr, look: Ptr }
 #[repr(C)] #[derive(Clone, Copy)] struct SiftSigns { s: Signs, look: Ptr, best: Ptr }
 #[repr(C)] #[derive(Clone, Copy)] struct Finalists { best: Ptr, ids: Ptr, x: Ptr, y: Ptr, head: Ptr, scales: Ptr, n: i32, all: i32 }
-#[repr(C)] #[derive(Clone, Copy)] struct PickFinal { g: Guess, best: Ptr, ids: Ptr }
+#[repr(C)] #[derive(Clone, Copy)] struct DrawFinal { v: Ptr, best: Ptr, ids: Ptr, token: Ptr, host: Ptr, n: i32, own: i32, inv_temp: f32, top_p: f32, u: f32, top_k: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Wide { st: Ptr, u1: Ptr, u2: Ptr, n1: Ptr, o1: Ptr, n2: Ptr, o2: Ptr, wr: [f32; 3], rt: [f32; 3], r1: [f32; 3], r2: [f32; 3], eps: f32 }
+#[repr(C)] #[derive(Clone, Copy)] struct WideBoth { a: Wide, u: Ptr, wr: [f32; 3], rt: [f32; 3] }
 #[repr(C)] #[derive(Clone, Copy)] struct Embed { table: Ptr, ids: Ptr, st: Ptr }
 #[repr(C)] #[derive(Clone, Copy)] struct Router { gate: Ptr, dw: Ptr, ds: Ptr, x: Ptr, logits: Ptr, lat: Ptr }
 #[repr(C)] #[derive(Clone, Copy)] struct RouteA { logits: Ptr, bias: Ptr, lat: Ptr, table: Ptr, route: Ptr, mail: Ptr, seq: u32, batch: u32 }
@@ -203,10 +206,10 @@ impl SpillKernels {
 #[repr(C)] #[derive(Clone, Copy)] struct Norm { x: Ptr, u1: Ptr, u2: Ptr, n1: Ptr, o1: Ptr, n2: Ptr, o2: Ptr, xs: i32, os: i32, eps: f32 }
 
 kernels! {
-    d_few d_wide p_wide d_embed d_route d_table
+    d_few d_wide p_wide p_wide_peek p_wide_both d_embed d_route d_table
     d_merge d_merge_ahead d_gdp p_gemm p_gemm_act p_gate p_route p_expert1 p_expert2 p_expert1_wide p_expert2_wide p_merge p_conv p_gdp p_gdp_blocks p_gdp_scan p_gdp_exact p_attn_exact p_gdp_norm d_attn_prep p_attn_prep d_idx_norm
-    p_idx_norm p_idx_score p_idx_tiles p_sift_few p_sift_floor p_sift p_sift_best p_dot_tiles t_row a_dot a_soft a_soft_short a_val d_attn_sum p_attn_sum t_hist t_pick t_count t_emit v_put s_adjust s_max s_gum s_sum s_pick d_token
-    d_copy d_flag d_stamp m_norm m_norm_many m_norm_half m_sum m_pick d_planes d_signs d_finalists m_pick_final
+    p_idx_norm p_idx_score p_idx_tiles p_sift_few p_sift_floor p_sift p_sift_best p_dot_tiles t_row a_dot a_soft a_soft_short a_val p_val d_attn_sum p_attn_sum t_hist t_pick t_count t_emit v_put s_adjust s_max s_gum s_sum s_pick d_token
+    d_copy d_flag d_stamp m_norm m_norm_many m_norm_half m_sum m_pick d_planes d_signs d_finalists d_draw_final
     c_gdp c_attn_prep c_dot c_soft c_soft_short c_val c_attn_sum
     d_attn_prep_i8 p_attn_prep_i8 a_dot_i8 a_val_i8 p_dot_tiles_i8 p_attn_exact_i8
     d_attn_prep_k6 p_attn_prep_k6 a_dot_k6 a_val_k6 p_dot_tiles_k6 p_attn_exact_k6
@@ -637,7 +640,7 @@ fn signs_test(few: bool) -> Result<(), String> {
     let sc: Vec<u16> = (0..rows * H / 32).map(|_| crate::gguf::f32_to_f16(1e-4 + (rnd() >> 48) as f32 * 1e-8)).collect();
     let norm: Vec<f32> = (0..H).map(|i| if i % 97 == 5 { 8.0 } else { 1.0 }).collect();
     let up = |v: *const u8, n: usize| { let p = hip::malloc(n); s.copy_h2d(p, v, n); s.sync(); p };
-    let (dn, x, y, red, token) = (up(norm.as_ptr() as _, H * 4), hip::malloc(H * 4), hip::malloc(16384 * 4), hip::malloc(4096), hip::malloc(256));
+    let (dn, x, y, token) = (up(norm.as_ptr() as _, H * 4), hip::malloc(H * 4), hip::malloc(16384 * 4), hip::malloc(256));
     // Q4_K with the same scales everywhere: a weight is 0.005 times a number from 0 to 15, less 0.0375
     let mut file = vec![0u8; if few { rows * H / 256 * 144 } else { 0 }];
     for b in file.chunks_exact_mut(144) {
@@ -675,10 +678,9 @@ fn signs_test(few: bool) -> Result<(), String> {
         s.launch(k("d_planes"), (1, 1), 96, &Planes { s: table, x, look });
         s.launch(k("d_signs"), (n, 1), 128, &SiftSigns { s: table, look, best });
         s.launch(k("d_finalists"), (n + 1024, 1), 32, &Finalists { best, ids: p(ids), x, y, head: head.w, scales: head.s, n: n as i32, all: rows as i32 });
-        s.launch(k("s_max"), (2, 1), 256, &SampleA { logits: y, red, list: 0, token: 0, out: 0, seq: 0, mode: 1, top_k: 0, inv_temp: 1.0, top_p: 1.0, min_p: 0.0, u: [0.0; ROWS] });
-        let ga = Guess { logits: y, red, token, host: p(host), n: 2 };
-        s.launch(k("m_sum"), (2, 1), 256, &ga);
-        s.launch(k("m_pick_final"), (1, 1), 1, &PickFinal { g: ga, best, ids: p(ids) });
+        // the likeliest word, drawn from all, drawn from a nucleus: one word is so far ahead that all three have to find it
+        let (inv_temp, top_p) = [(0.0, 1.0), (1.0, 1.0), (1.0, 0.95)][i % 3];
+        s.launch(k("d_draw_final"), (1, 1), 256, &DrawFinal { v: y, best, ids: p(ids), token, host: p(host), n: n as i32, own: EXTRA as i32, inv_temp, top_p, u: (rnd() >> 40) as f32 / 16777216.0, top_k: 0 });
         s.sync();
         us = us.min(t.elapsed().as_secs_f64() * 1e6);
         let got = unsafe { (host.read_volatile(), f32::from_bits(host.add(1).read_volatile())) };
@@ -686,7 +688,7 @@ fn signs_test(few: bool) -> Result<(), String> {
     }
     print!("the draft head's words by signs{}: 200 of 200 found,", if few { ", head in Q4_K" } else { "" });
     println!(" {us:.1} us (with the wait for the card)");
-    for p in [head.w, if few { 0 } else { head.s }, dn, x, y, red, token] { if p != 0 { hip::free(p); } }
+    for p in [head.w, if few { 0 } else { head.s }, dn, x, y, token] { if p != 0 { hip::free(p); } }
     Ok(())
 }
 /// d_choose against its three kernels one after the other: the same bits, also in the mails, many times in a row, because which group ends
@@ -1646,12 +1648,19 @@ impl Engine {
     }
     /// Update the streams (if u1), then up to two normalized reads.
     fn wide(&self, k: Kernel, t: usize, up: Option<(Ptr, Ptr, &WriteOp)>, o1: Option<(Ptr, &ReadOp)>, o2: Option<(Ptr, &ReadOp)>) {
+        self.main.launch(k, (t as u32, 1), 256, &self.wide_args(up, o1, o2));
+    }
+    fn wide_args(&self, up: Option<(Ptr, Ptr, &WriteOp)>, o1: Option<(Ptr, &ReadOp)>, o2: Option<(Ptr, &ReadOp)>) -> Wide {
         let w = up.map_or(WriteOp::default(), |u| *u.2);
         let (a, b) = (o1.map_or(ReadOp::default(), |x| *x.1), o2.map_or(ReadOp::default(), |x| *x.1));
-        self.main.launch(k, (t as u32, 1), 256, &Wide {
+        Wide {
             st: self.sc.st, u1: up.map_or(0, |u| u.0), u2: up.map_or(0, |u| u.1), n1: a.norm, o1: o1.map_or(0, |x| x.0), n2: b.norm, o2: o2.map_or(0, |x| x.0),
             wr: w.wr, rt: w.rt, r1: a.r, r2: b.r, eps: self.m.eps,
-        });
+        }
+    }
+    /// The end of a prompt's block after `p_wide_peek`: the update from the mixer, which that one did not store, and then `up`.
+    fn wide_both(&self, t: usize, was: &WriteOp, up: (Ptr, Ptr, &WriteOp), o1: Option<(Ptr, &ReadOp)>, o2: Option<(Ptr, &ReadOp)>) {
+        self.main.launch(self.k.p_wide_both, (t as u32, 1), 256, &WideBoth { a: self.wide_args(Some(up), o1, o2), u: self.sc.um, wr: was.wr, rt: was.rt });
     }
     /// The reads block `b` starts with: mixer input into xa and, for MoE blocks, router input into xr. Past the end: head input.
     fn next_reads<'a>(&self, m: &'a Model, b: usize) -> (Option<(Ptr, &'a ReadOp)>, Option<(Ptr, &'a ReadOp)>) {
@@ -1872,7 +1881,8 @@ impl Engine {
     fn forget(&mut self) { self.near.forget(); self.look.heard = [0; 2]; }
     /// One guess: takes in `n` pairs, then puts the most likely token after the last one at `out` and into `host`.
     /// The hidden state that led to it goes to sc.dh. Nothing here touches the model's own state.
-    fn draft_step(&self, d: &Draft, ids: Ptr, hs: Ptr, n: usize, at: usize, out: Ptr, host: Ptr, mail: Ptr) {
+    #[allow(clippy::too_many_arguments)]
+    fn draft_step(&self, d: &Draft, ids: Ptr, hs: Ptr, n: usize, at: usize, out: Ptr, host: Ptr, mail: Ptr, luck: Option<(&Sampling, f32)>) {
         self.draft_in(d, ids, hs, n, at);
         let (k, s, sc, eps) = (self.k, self.main, &self.sc, self.m.eps);
         let row = |p: Ptr, w: usize| p + ((n - 1) * w * 4) as Ptr;
@@ -1903,11 +1913,8 @@ impl Engine {
             s.launch(k.d_planes, (1, 1), 96, &Planes { s: signs, x: sc.dh, look });
             s.launch(k.d_signs, (n, 1), 128, &SiftSigns { s: signs, look, best });
             s.launch(k.d_finalists, (n + own as u32, 1), 32, &Finalists { best, ids, x: sc.dh, y: sc.guessed, head: head.w, scales: head.s, n: n as i32, all: VOCAB as i32 });
-            let parts = 1 + (own > 0) as u32;
-            s.launch(k.s_max, (parts, 1), 256, &SampleA { logits: sc.guessed, red: sc.red, list: 0, token: 0, out: 0, seq: 0, mode: 1, top_k: 0, inv_temp: 1.0, top_p: 1.0, min_p: 0.0, u: [0.0; ROWS] });
-            let ga = Guess { logits: sc.guessed, red: sc.red, token: out, host, n: parts as i32 };
-            s.launch(k.m_sum, (parts, 1), 256, &ga);
-            s.launch(k.m_pick_final, (1, 1), 1, &PickFinal { g: ga, best, ids });
+            let (inv_temp, top_p, top_k, u) = luck.map_or((0.0, 1.0, 0, 0.0), |(sp, u)| (1.0 / sp.temp, sp.top_p, sp.top_k, u));
+            s.launch(k.d_draw_final, (1, 1), 256, &DrawFinal { v: sc.guessed, best, ids, token: out, host, n: n as i32, own: own as i32, inv_temp, top_p, u, top_k });
             return;
         }
         let rows = match d.few {
@@ -1921,7 +1928,7 @@ impl Engine {
     }
     /// Guesses up to `most` tokens after `input`, going on while the chance that all of them are right is good enough.
     /// Returns where the pass finds [input, guesses], and the guesses with the draft head's own confidence.
-    fn draft(&mut self, input: u32, most: usize, _: (&Sampling, [f32; ROWS])) -> (Ptr, Vec<(u32, f32)>) {
+    fn draft(&mut self, input: u32, most: usize, (sp, us): (&Sampling, [f32; ROWS])) -> (Ptr, Vec<(u32, f32)>) {
         self.hear();
         let m = self.m.clone();
         let d = m.draft.as_ref().unwrap();
@@ -1929,11 +1936,13 @@ impl Engine {
         let gid = self.sc.token + 64;
         self.main.launch(self.k.d_token, (1, 1), 1, &TokenA { token: gid, v: input });
         let (mut out, mut all) = (vec![], 1.0);
+        // Where the model draws from all words, a guess that is drawn with the same random number meets it more often than the likeliest word.
+        let drawn = sp.temp > 0.0 && sp.top_p >= 1.0 && sp.top_k <= 0;
         for i in 0..most {
             let (ids, hs, c, at) = if i == 0 { (self.pair_ids(), self.last_h, c, self.pairs) } else { (gid + (i * 4) as Ptr, self.sc.dh, 1, self.pairs + c + i - 1) };
             let host = unsafe { &*(self.guess_at(i) as *const [AtomicU32; 2]) };
             host[0].store(u32::MAX, Release);
-            self.draft_step(d, ids, hs, c, at, gid + (i * 4 + 4) as Ptr, p(self.guess_at(i)), p(self.mails) + ((MOE * VT + i) * 4096) as Ptr);
+            self.draft_step(d, ids, hs, c, at, gid + (i * 4 + 4) as Ptr, p(self.guess_at(i)), p(self.mails) + ((MOE * VT + i) * 4096) as Ptr, drawn.then_some((sp, us[i])));
             self.flush();
             spin(|| host[0].load(Acquire) != u32::MAX);
             let (tok, prob) = (host[0].load(Acquire), f32::from_bits(host[1].load(Acquire)));
@@ -1997,7 +2006,7 @@ impl Engine {
         t("dense up", 4, du.bytes(), &|| s.launch(self.kt.d_gemv_3072_act[0], (groups(du.n, 4), 1), 96, &Gemv { w: du.w, s: du.s, x: sc.xr, y: sc.hid, rows: du.n as i32 }));
         t("dense down", 4, dd.bytes(), &|| self.gemv(&dd, sc.hid, sc.us, 1));
         t("output head", 1, m.head.bytes(), &|| self.gemv(&m.head, sc.xa, sc.vocab, 1));
-        if let Some(d) = &m.draft { t("draft head, one guess", 0, 0, &|| self.draft_step(d, p(self.h_ids), sc.xa, 1, 2048, sc.token + 68, p(self.guess_at(0)), p(self.mails) + (MOE * VT * 4096) as Ptr)); }
+        if let Some(d) = &m.draft { t("draft head, one guess", 0, 0, &|| self.draft_step(d, p(self.h_ids), sc.xa, 1, 2048, sc.token + 68, p(self.guess_at(0)), p(self.mails) + (MOE * VT * 4096) as Ptr, None)); }
         println!("sum {:.2} ms per token", total / 1000.0);
         self.bandwidth();
     }
@@ -2232,16 +2241,16 @@ impl Engine {
             match &blk.ffn {
                 Ffn::None => self.wide(k.p_wide, t, Some((sc.um, 0, &blk.awrite)), r1, r2),
                 Ffn::Dense(up, down) => {
-                    self.wide(k.p_wide, t, Some((sc.um, 0, &blk.awrite)), Some((xf, &blk.fread)), None);
+                    self.wide(k.p_wide_peek, t, Some((sc.um, 0, &blk.awrite)), Some((xf, &blk.fread)), None);
                     for o in (0..t).step_by(SUB) {
                         let n = SUB.min(t - o);
                         self.gemm(up, xf + (o * H * 2) as Ptr, sc.inter, n, true);
                         self.gemm(down, sc.inter, sc.us + (o * H * 2) as Ptr, n, false);
                     }
-                    self.wide(k.p_wide, t, Some((sc.us, 0, &blk.fwrite)), r1, r2);
+                    self.wide_both(t, &blk.awrite, (sc.us, 0, &blk.fwrite), r1, r2);
                 }
                 Ffn::Moe(q) => {
-                    self.wide(k.p_wide, t, Some((sc.um, 0, &blk.awrite)), Some((xf, &blk.fread)), None);
+                    self.wide(k.p_wide_peek, t, Some((sc.um, 0, &blk.awrite)), Some((xf, &blk.fread)), None);
                     self.stamp("wide");
                     for o in (0..t).step_by(TASKS) {
                         let n = TASKS.min(t - o);
@@ -2258,7 +2267,7 @@ impl Engine {
                     self.stamp("merge");
                     self.gemm(&q.up, sc.lat, sc.uu, t, false);
                     self.stamp("up from the experts");
-                    self.wide(k.p_wide, t, Some((sc.us, sc.uu, &blk.fwrite)), r1, r2);
+                    self.wide_both(t, &blk.awrite, (sc.us, sc.uu, &blk.fwrite), r1, r2);
                 }
             }
             self.stamp(if matches!(blk.ffn, Ffn::Dense(..)) { "dense" } else { "wide" });
@@ -2363,7 +2372,7 @@ impl Engine {
                 s.launch(if tiles { k.p_dot_tiles } else { k.a_dot }, g, 32, &t);
                 self.stamp("attention, keys");
                 s.launch(soft, (16, c as u32), soft_threads, &t);
-                s.launch(k.a_val, (g.0 * 4, g.1), 32, &t);
+                if hip::gpu().rdna2() { s.launch(k.a_val, (g.0 * 4, g.1), 32, &t); } else { s.launch(k.p_val, g, 32, &t); } // RDNA 2 gains nothing from it
                 s.launch(k.p_attn_sum, (16, c as u32), 256, &t);
                 self.stamp("attention, softmax and values");
             }

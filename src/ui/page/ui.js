@@ -235,8 +235,8 @@ function burn(dt) {
 }
 
 /// The last minute as two curves that move on by themselves, reading and writing, each with a scale of its own. They run a little late, so
-/// that the next number is always there before it is needed. How fast a prompt was read is only known when that is done: until then a low
-/// mark says that it is being read, then the curve grows out of it.
+/// that the next number is always there before it is needed. How fast a prompt is read is known after a second, or when that is done if it
+/// takes less: until then a low mark says that it is being read, then the curve grows out of it.
 const PASTS = [
   { id: "read-past", at: 2, step: 500, line: "#4fa3e0", fill: ["rgb(79 163 224 / .24)", "rgb(79 163 224 / 0)"], mark: "#2f6590", what: "reading" },
   { id: "write-past", at: 3, step: 50, line: "#ffa04d", fill: ["rgb(255 160 77 / .26)", "rgb(255 160 77 / 0)"], what: "writing" }];
@@ -742,14 +742,15 @@ async function drawSettings() {
   put($("set-text"), !m ? (scanning ? "Looking for models ..." : "There is no model yet that can run.") : mine.length ? "" : "There are no settings for this model yet: Pyroclast chooses everything itself.");
   show($("save-row"), mine.length > 0);
   $("options").replaceChildren(...mine.map(o => {
-    const s = el("select"), label = el("label", "", o.label), list = o.values.slice();
+    const s = el(o.typed ? "input" : "select"), label = el("label", "", o.label), list = o.values.slice();
     // a value from the terminal or by hand that is not in the list
     if (values[o.name] && !list.some(v => v[0] === values[o.name])) list.push([values[o.name], values[o.name]]);
     s.id = "option-" + o.name; label.htmlFor = s.id;
-    s.append(...list.map(v => { const x = el("option", "", v[1]); x.value = v[0]; return x; }));
+    if (o.typed) { s.type = "text"; s.placeholder = o.values[0][1]; s.spellcheck = false; s.autocapitalize = "off"; }
+    else s.append(...list.map(v => { const x = el("option", "", v[1]); x.value = v[0]; return x; }));
     s.value = values[o.name];
     const mark = () => s.classList.toggle("set", s.value !== "");
-    s.onchange = () => { values[o.name] = s.value; mark(); put($("saved"), ""); drawSave(); };
+    s.onchange = s.oninput = () => { values[o.name] = s.value.trim(); mark(); put($("saved"), ""); drawSave(); };
     mark();
     return el("div", "option", el("div", "option-info", label, el("p", "", o.what)), s);
   }));
@@ -764,7 +765,7 @@ function drawSave() {
   if (changed) put($("saved"), `${changedList.length} ${changedList.length === 1 ? "setting" : "settings"} changed`);
 }
 $("which").onchange = () => { which = $("which").value; drawSettings(); };
-$("reset").onclick = () => { for (const s of document.querySelectorAll("#options select")) if (s.value) { s.value = ""; s.onchange(); } };
+$("reset").onclick = () => { for (const s of document.querySelectorAll("#options select, #options input")) if (s.value) { s.value = ""; s.onchange(); } };
 $("save").onclick = () => act($("save"), async () => {
   const live = state.own && isIt(chosen());
   await post("/api/settings", { id: which, values, restart: live });

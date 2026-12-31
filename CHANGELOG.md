@@ -2,6 +2,41 @@
 
 Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from version to version](docs/benchmarks/versions.md).
 
+## 0.7.5 - 2026-12-31
+
+**Faster**
+
+Measured against 0.7.4 with `pyroclast bench`, in tok/s:
+
+| Model | Prompt | Reading | | Writing |
+|---|--:|--:|--:|--:|
+| DeepSeek V4.1 Flash, 2-bit | 16K | 2,018 -> **2,171** | +7.6% | no clear difference |
+| NemoChonk, 4-bit | 32K | 5,731 -> **6,051** | +5.6% | 208 -> 208 |
+| Gemma 4 31B, 4-bit | 8K | 1,205 -> **1,247** | +3.5% | 172 -> **180**\* |
+| Qwen4 35B-A3B, 4-bit | 8K | 8,440 -> **8,687** | +2.9% | 361 -> 360 |
+| Qwen3.8-Flash-Next, 4-bit | 16K | 3,608 -> **3,714** | +2.9% | no clear difference |
+| Gemma 4 26B, 4-bit | 8K | 7,517 -> **7,569** | +0.7% | 414 -> **427** |
+
+NemoChonk in BetterBench, one run each: 2K 4,778 -> 4,894, 8K 5,419 -> 5,879, 16K 5,573 -> 5,914, 32K 5,581 -> 5,937 tok/s.
+
+\* In BetterBench, with a build from shortly before this version.
+
+- **DeepSeek reads prompts about 7% faster**, by [leisenx111](https://github.com/leisenx111) (#198): half of the threads unpack the next weights while the others multiply. Prompts of 64,000 tokens gain more, because the card now reads 32,768 tokens at a time where it has room for that.
+- **NemoChonk reads about 6% faster**, with the same results to the last bit. Groups with few words of an expert left half of the threads idle, and the weights of the experts' second half waited for each other on their way into the card's fast memory.
+- **Qwen4 and Qwen3.8-Flash-Next read about 3% faster.**
+- **Gemma 4 writes 3 to 5% faster**, and the 31B reads 3% faster.
+- **RDNA 2:** NemoChonk in i-quants read about 6% slower since 0.7.3 (#200, reported by [douggreer](https://github.com/douggreer)). The calculation runs in its old order again there. We have no such card: please tell us whether it is as fast as before.
+
+**New**
+- **DeepSeek V4.1 Flash in IQ1_S**, the smallest file so far, by [tuukka-miettinen](https://github.com/tuukka-miettinen) (#195).
+- **Names of a proxy**, such as llama-swap, can be set on the Settings page and not only with `--hosts`, by [ramontriton](https://github.com/ramontriton) (#196, #194).
+- **Docker:** a script writes the `.env` file, and the container has fewer rights, by [ramontriton](https://github.com/ramontriton) (#197).
+- **`PYROCLAST_CARD_COPIES=off`** for PCs that crash while NemoChonk in i-quants reads a prompt, by [douggreer](https://github.com/douggreer) (#199).
+
+**Fixed**
+- **The graph of the reading speed moves while a prompt is read**, not only when it is done, by [ppkrol](https://github.com/ppkrol) (#204, #201).
+- **Qwen4 files whose word table is laid out differently load**, by [cwtopel](https://github.com/cwtopel) (#203, #202).
+
 ## 0.7.4 - 2026-12-31
 
 **Fixed**

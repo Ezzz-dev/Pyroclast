@@ -521,12 +521,22 @@ hf download ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF --include "*IQ2_XX
 
 ### DeepSeek finetunes and other files
 
+The five **ISTA-DASLab GSQ-RCO IQ1_S** shards take 96.71 GiB. They use Q1_0 in the routed experts of 24 layers.
+They share the 103 GiB Engram table with IQ2_XXS. Fetch it once and point `--model` at the first IQ1_S shard.
+If the table is in another directory, give its path with `--ple`. The `deepseek` alias still selects IQ2_XXS.
+
+```powershell
+$dir = "models\DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF"
+hf download ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF --include "*IQ1_S-0*.gguf" "*Engram-IQ4_NL.gguf" --local-dir $dir
+pyroclast serve --model "$dir\DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_S-00001-of-00005.gguf"
+```
+
 Any finetune of DeepSeek V4.1 Flash can run, and any other file of it, such as [those from Unsloth](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF) from UD-IQ1_S to UD-Q8_K_XL.
 
 | Part of the model | Formats it can have |
 | --- | --- |
-| Experts, another one in every block if need be | IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, Q2_K, Q3_K, MXFP4 |
-| All other matrices, the output and the words | those, IQ4_XS, IQ4_NL, Q4_0, Q4_1, Q4_K, Q5_0, Q5_1, Q5_K, Q6_K, Q8_0, BF16 and F16 |
+| Experts, another one in every block if need be | Q1_0, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, Q2_K, Q3_K, MXFP4 |
+| All other matrices, the output and the words | those except Q1_0, plus IQ4_XS, IQ4_NL, Q4_0, Q4_1, Q4_K, Q5_0, Q5_1, Q5_K, Q6_K, Q8_0, BF16 and F16 |
 | Word table for the layers | IQ4_NL, Q2_K, Q3_K, Q4_0, Q4_1, Q4_K, Q5_0, Q5_1, Q5_K, Q6_K, Q8_0, F8 (MXFP8), BF16, F16 |
 
 - **Within a block,** the first two matrices of its experts have to have the same format.

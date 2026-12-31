@@ -101,6 +101,7 @@ pub struct Seen {
     pub up: bool, pub ready: bool, pub name: String, version: String, sees: bool, ctx: usize, fit: usize, experts: usize,
     doing: &'static str, began: Option<Instant>, first: f64, total: f64, active: usize, queued: usize, slots: usize, agents: Vec<Agent>,
     prompt: Option<[f64; 4]>, // of the one being read: tokens known, all, known from before, milliseconds so far
+    knows: Marks, // seconds and tokens of that prompt, for its speed right now
     marks: Marks, paces: HashMap<usize, Marks>, raw: Option<J>, last: Speeds, chat: usize,
     pc: Pc,
     /// which process `log` and `from` are about; `mine`: it has given our logs folder its lines
@@ -162,12 +163,13 @@ impl Seen {
         }
         self.total = total;
         self.learnt = s.get("learnt").and_then(Learnt::of);
-        self.prompt = s.get("prompt").and_then(|p| <[f64; 4]>::try_from(p.arr().iter().filter_map(J::num).collect::<Vec<_>>()).ok());
+        let before = std::mem::replace(&mut self.prompt, s.get("prompt").and_then(|p| <[f64; 4]>::try_from(p.arr().iter().filter_map(J::num).collect::<Vec<_>>()).ok()));
+        self.follow(before);
         // reading is counted after every portion of a prompt, with one chat that is the whole prompt
         if let Some([tokens, ms]) = s.get("read").map(|r| r.arr().iter().filter_map(J::num).collect::<Vec<_>>()).as_deref() {
             let (new, took) = self.count.replace((*tokens, *ms)).map_or((0.0, 0.0), |c| (tokens - c.0, ms - c.1));
             // a follow-up of a few tokens says nothing about the speed
-            if new >= 20.0 && took > 0.0 { let v = new / took * 1000.0; if self.slots > 1 && new >= 1000.0 { self.last.long = v; } if !self.know_read(v) { self.quick = Some(v); } }
+            if new >= 20.0 && took > 0.0 { let v = new / took * 1000.0; if self.slots > 1 && new >= 1000.0 { self.last.long = v; } if !self.know_read(v) && !self.past.back().is_some_and(|p| p.reads) { self.quick = Some(v); } }
         }
         if doing == "writing" { mark(&mut self.marks, now, total); }
         self.agents = s.get("agents").map_or(vec![], |a| a.arr().iter().map(|a| {
@@ -190,6 +192,7 @@ impl Seen {
             self.same = pid.is_some_and(super::pc::is_us);
             self.past.clear();
             (self.count, self.quick) = (None, None);
+            self.knows.clear();
         }
         self.from = from;
         if pid.is_none() { return; }
@@ -204,12 +207,20 @@ impl Seen {
         let write = if self.doing == "writing" { steady(&self.marks) } else { Some(0.0) };
         if let Some(v) = write { self.know(v); }
         let reads = self.doing == "reading" || self.agents.iter().any(|a| a.state == "reading");
-        let read = self.quick.take().or(if reads { None } else { Some(0.0) });
+        let now = if reads { steady(&self.knows) } else { None };
+        if let Some(v) = now { self.know_read(v); }
+        let read = self.quick.take().or(if reads { now } else { Some(0.0) });
         self.past.push_back(Past { at: Instant::now(), reads, read, write });
+    }
+    /// Notes how far the prompt is. `before`: what was said of it last time. Its own clock counts, which stands still between two portions.
+    fn follow(&mut self, before: Option<[f64; 4]>) {
+        let Some([known, all, had, ms]) = self.prompt else { self.knows.clear(); return };
+        if before.is_none_or(|b| b[1] != all || b[2] != had || b[3] > ms) { self.knows.clear(); } // another one
+        if ms > 0.0 && self.knows.back().is_none_or(|k| ms / 1000.0 > k.0) { mark(&mut self.knows, ms / 1000.0, known); }
     }
     /// The beginning of an answer gets the speed that was measured over it.
     fn know(&mut self, v: f64) { for p in self.past.iter_mut().rev().take_while(|p| p.write.is_none()) { p.write = Some(v); } }
-    /// The same for a portion of a prompt. False if nobody saw it being read.
+    /// The same for a prompt, or a portion of one. False if there was nothing without a speed.
     fn know_read(&mut self, v: f64) -> bool {
         let mut any = false;
         for p in self.past.iter_mut().rev().take_while(|p| p.read.is_none()) { p.read = Some(v); any = true; }
@@ -287,7 +298,7 @@ pub fn run(ui: &Ui) {
         std::thread::sleep(Duration::from_millis(if watched { 350 } else { 2000 }));
     }
 }
-pub fn gone(s: &mut Seen) { (s.up, s.ready, s.doing, s.active, s.queued, s.raw, s.chat) = (false, false, "idle", 0, 0, None, 0); s.agents.clear(); s.marks.clear(); s.prompt = None; (s.pid, s.same, s.from, s.prompts, s.lan, s.lan_control) = (None, false, None, (0.0, 0.0), false, false); }
+pub fn gone(s: &mut Seen) { (s.up, s.ready, s.doing, s.active, s.queued, s.raw, s.chat) = (false, false, "idle", 0, 0, None, 0); s.agents.clear(); s.marks.clear(); s.knows.clear(); s.prompt = None; (s.pid, s.same, s.from, s.prompts, s.lan, s.lan_control) = (None, false, None, (0.0, 0.0), false, false); }
 
 /// GiB of graphics memory in use and in all.
 fn vram(ui: &Ui) -> Option<(f64, f64)> {
@@ -356,6 +367,41 @@ mod tests {
         assert_eq!(of(&l.json()), Some(l));
         for bad in [r#"{"tokens":3,"experts":8,"fire":[[1,2,3]]}"#, r#"{"tokens":3,"experts":8,"fire":[[1,2,3,9]]}"#, r#"{"tokens":3,"experts":0,"fire":[[0,0,0,0]]}"#, r#"{"tokens":3,"experts":8,"fire":[]}"#, r#"{"experts":8,"fire":[[1,2,3,8]]}"#] { assert_eq!(of(bad), None, "{bad}"); }
         assert!(Learnt::of(&J::parse("null").unwrap()).is_none());
+    }
+    #[test] fn a_long_prompt_shows_its_speed_while_it_is_read() {
+        let mut s = Seen::default();
+        // `prompt`: known, all, known from before, milliseconds; `read`: tokens and milliseconds of all that were read
+        let look = |s: &mut Seen, prompt: &str, read: (u32, u32)| {
+            s.stats(&J::parse(&format!(r#"{{"active":{},"decoding":0,"slots":1,"queued":0,"agents":[],"prompt":{prompt},"tokens_total":0,"read":[{},{}],"last":null,"now":1.0}}"#, (prompt != "null") as u32, read.0, read.1)).unwrap());
+            s.remember();
+        };
+        let near = |p: &Past, v: f64| p.read.is_some_and(|r| (r - v).abs() < 1.0);
+        look(&mut s, "null", (5000, 2000));
+        // 2,000 tokens per second, after 1,000 that were there
+        for i in 0..8 {
+            look(&mut s, &format!("[{},90000,1000,{}]", 1000 + i * 800, i * 400), (5000, 2000));
+            // the first second has no speed of its own, then it gets the one that was measured over it
+            assert!(s.past.iter().skip(1).all(|p| p.reads && if i < 4 { p.read.is_none() } else { near(p, 2000.0) }), "{i}");
+        }
+        // no news between two looks: the speed stays
+        look(&mut s, "[6600,90000,1000,2800]", (5000, 2000));
+        assert!(near(s.past.back().unwrap(), 2000.0));
+        // it gets slower, and what was shown before stays as it was
+        for i in 1..6 { look(&mut s, &format!("[{},90000,1000,{}]", 6600 + i * 400, 2800 + i * 400), (5000, 2000)); }
+        assert!(near(s.past.back().unwrap(), 1000.0) && near(&s.past[5], 2000.0));
+        // its end is no peak of its own
+        look(&mut s, "null", (94000, 60000));
+        assert_eq!(s.past.back().unwrap().read, Some(0.0));
+        // another one right after it begins anew, and a short one gets its speed at the end as ever
+        look(&mut s, "[50000,90000,1000,40000]", (94000, 60000)); look(&mut s, "[60000,90000,1000,41000]", (94000, 60000));
+        assert!(near(s.past.back().unwrap(), 10000.0));
+        look(&mut s, "[2300,3000,2000,100]", (184000, 100000));
+        assert_eq!(s.past.back().unwrap().read, None);
+        look(&mut s, "null", (185000, 100500));
+        assert!(near(&s.past[s.past.len() - 2], 2000.0) && s.past.back().unwrap().read == Some(0.0));
+        // one between two looks is still seen
+        look(&mut s, "null", (185300, 100600));
+        assert!(near(s.past.back().unwrap(), 3000.0));
     }
     #[test] fn reads_what_the_server_says() {
         let mut s = Seen::default();

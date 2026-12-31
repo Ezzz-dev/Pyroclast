@@ -7,13 +7,14 @@ The image that runs is Ubuntu 24.04 with the HIP runtime, Pyroclast, and Python 
 ## Start
 
 1. Put the model in a folder, for example `~/models`. See [MODELS.md](MODELS.md).
-2. Copy the example settings and change them to fit your PC:
+2. Write the settings for your PC, here with a model that lies in `~/models`:
 
    ```sh
-   cp .env.example .env
+   tools/docker_env.sh ~/models NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf
    ```
 
-   Each setting is explained in the file.
+   It fills in the groups that may use the card, your user, the chip, and how much RAM the model gets, and says so if the driver or a supported card is missing. Settings that `.env` already has stay as they are.
+   Then look through `.env`, above all at `DRAFT` and `EYES`. Each setting is explained there. By hand it works too: `cp .env.example .env`, and change it.
 
 3. Build and start:
 
@@ -42,6 +43,7 @@ The server answers at `http://127.0.0.1:8083/v1`.
   docker compose run --rm pyroclast bench --pp 8000 --tg 256 $M
   ```
 - **Health:** Docker asks `/health` every 30 seconds. While the model loads, for up to 30 minutes, a failure does not count. After that, three failures in a row make the container `unhealthy`. Docker only shows this; it does not restart the container for it.
+- **Rights:** the container has no Linux capabilities, cannot get new rights, and can write only to `/tmp`, which is in RAM, and to the model folder.
 - **Tested** in version 0.6.5 on an RX 7900 XTX with Arch Linux as the host, with NemoChonk. The health check, pictures and the network of its own came later and **have not been tried in Docker yet**. Reports are welcome.
 - **Not covered:** the page in the browser, `pyroclast ui`, its saved chats and settings.
 
@@ -71,4 +73,4 @@ BIND=0.0.0.0
 - **Other containers** in the same Docker network reach it at `http://pyroclast:8083/v1`, whatever `PUBLISH` says. Pyroclast answers requests to a name only if it knows the name: set `HOSTS=pyroclast` (`--hosts`), several names separated by commas. Plain addresses and `localhost` always work. A web page that calls Pyroclast from the browser needs its own name in `HOSTS` too.
 - **`HOSTS` is not a lock.** It only keeps out web pages and names you did not list. It does not decide which devices may connect.
 - `PORT` must be a single number here.
-- This needs a Docker Compose that knows `!reset`; `docker compose config` shows an error if yours does not.
+- **This needs Docker Compose 2.18.0 or newer** (`docker compose version`). Older ones do not know `!reset` and say nothing: 2.17.3 leaves the container in the host's network, where `BIND=0.0.0.0` opens it to every device. Without `compose.bridge.yaml`, 2.17.3 also reads the settings.

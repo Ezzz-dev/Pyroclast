@@ -22,6 +22,11 @@ services:
       - "${VIDEO_GID:?set VIDEO_GID}"
       - "${RENDER_GID:?set RENDER_GID}"
     user: "${PUID:-1000}:${PGID:-1000}"
+    # Pyroclast needs the two devices and no other rights. It writes to /tmp and beside the model, nowhere else.
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs: [/tmp]
     environment:
       HOME: /tmp
     volumes:

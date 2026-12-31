@@ -66,8 +66,11 @@ fn full_index(layer: usize) -> usize { layer / 6 }
 #[repr(C)] #[derive(Clone, Copy)] struct Adjust { logits: Ptr, list: Ptr, n: [i32; DRAWN], rep: f32 }
 #[repr(C, align(64))] struct Out { seq: AtomicU32, token: u32, overflow: u32, max_logit: f32 }
 
+/// Tokens of a chunk from which the kernels for one format are faster than those for any, and the rows of their groups.
+const LONG: usize = 768;
+const LONG_ROWS: usize = 256;
 macro_rules! kernels { ($($n:ident)*) => { struct Kernels { $($n: Kernel,)* } impl Kernels { fn new(m: &Module) -> Kernels { Kernels { $($n: m.get(stringify!($n)),)* } } } } }
-kernels! { d_mix d_mix_ffn d_mix8 d_mix8_ffn d_sums p_mix p_mix_ffn g_words g_turn a_prep_near a_near a_join_near a_join_near_s c_prep_near c_near c_join_near c_join_near_s p_ring t_hist t_pick t_count t_emit s_adjust s_max s_gum s_sum s_pick d_stamp }
+kernels! { d_mix d_mix_ffn d_mix8 d_mix8_ffn d_sums p_mix p_mix_ffn p_one_k4 p_ffn_k4 p_one_k5 p_ffn_k5 g_words g_turn a_prep_near a_near a_join_near a_join_near_s c_prep_near c_near c_join_near c_join_near_s p_ring t_hist t_pick t_count t_emit s_adjust s_max s_gum s_sum s_pick d_stamp }
 
 /// Buffers for one pass. `sx`, `smid`: the sums of the inputs in `x` and `mid`, see kernels/mix.h. The attention's result lies where the middle of the feed-forward is written later.
 struct Scratch { h: Ptr, x: Ptr, y: Ptr, mid: Ptr, part: Ptr, dots: Ptr, logits: Ptr, hist: Ptr, meta: Ptr, cnt: Ptr, list: Ptr, red: Ptr, token: Ptr, turns: Ptr, sx: Ptr, smid: Ptr }
@@ -280,6 +283,12 @@ impl Engine {
     }
 
     // ------------------------------------------------------------ the graph
+    /// For `n` tokens of a long prompt and matrices of one format: the kernels for a product, and for the middle of the feed-forward. Only for
+    /// cards with registers enough.
+    fn one(&self, m: &[Mat], n: usize) -> Option<(Kernel, Kernel)> {
+        if n < LONG || !matches!(hip::gpu().chip.as_str(), "gfx1100" | "gfx1101" | "gfx1151" | "gfx1200" | "gfx1201") || m.iter().any(|x| x.ty != m[0].ty || x.n % LONG_ROWS != 0) { return None; }
+        match m[0].ty { crate::gguf::Q4_K => Some((self.k.p_one_k4, self.k.p_ffn_k4)), crate::gguf::Q5_K => Some((self.k.p_one_k5, self.k.p_ffn_k5)), _ => None }
+    }
     /// y = W x with matrices of any formats, up to three one under the other. `bend`: for the output head.
     #[allow(clippy::too_many_arguments)]
     fn mix(&self, m: &[Mat], x: Ptr, y: Ptr, stride: usize, n: usize, scale: f32, prompt: bool, bend: bool) {
@@ -293,7 +302,17 @@ impl Engine {
             for from in (0..n).step_by(WIDEST) { sum(x + (from * m[0].k * 2) as Ptr, (n - from).min(WIDEST)); self.main.launch(self.k.d_mix, (groups(rows, MIX_ROWS), 1), 256, &Formats { x: x + (from * m[0].k * 2) as Ptr, y: y + (from * stride * 4) as Ptr, t: (n - from).min(WIDEST) as i32, ..a }); }
             return;
         }
-        if prompt { let (g, first) = hip::tiles(n, rows); return self.main.launch(self.k.p_mix, g, 128, &Formats { parts: 1 + first as i32, ..a }); }
+        if prompt {
+            let mut at = 0;
+            for m in if n < LONG { m.chunks(m.len()).collect::<Vec<_>>() } else { m.chunk_by(|a, b| a.ty == b.ty).collect() } {
+                let rows = m.iter().map(|m| m.n).sum();
+                let (k, per) = self.one(m, n).map_or((self.k.p_mix, 128), |k| (k.0, LONG_ROWS));
+                let (g, first) = hip::tiles_of(n, rows, 128, per);
+                self.main.launch(k, g, per as u32, &Formats { parts: 1 + first as i32, ..self.mix_args(m, x, y + (at * 4) as Ptr, stride, n, scale, 1, bend) });
+                at += rows;
+            }
+            return;
+        }
         if bend && self.unsummed { sum(x, n); }
         self.main.launch(if n <= NARROW { self.k.d_mix8 } else { self.k.d_mix }, (groups(rows, MIX_ROWS), parts as u32), 256, &a);
     }
@@ -314,7 +333,11 @@ impl Engine {
             }
             return;
         }
-        if prompt { let (g, first) = hip::tiles(n, 2 * MIDDLE); return self.main.launch(self.k.p_mix_ffn, g, 128, &Formats { parts: 1 + first as i32, ..a }); }
+        if prompt {
+            let (k, per) = self.one(pair, n).map_or((self.k.p_mix_ffn, 128), |k| (k.1, LONG_ROWS));
+            let (g, first) = hip::tiles_of(n, 2 * MIDDLE, 128, per);
+            return self.main.launch(k, g, per as u32, &Formats { parts: 1 + first as i32, ..a });
+        }
         self.main.launch(if n <= NARROW { self.k.d_mix8_ffn } else { self.k.d_mix_ffn }, (groups(MIDDLE, MIX_ROWS), 1), 256, &a);
     }
     fn stamp(&self, what: &'static str) { stamps::stamp(&self.main, self.k.d_stamp, what); }
