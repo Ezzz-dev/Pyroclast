@@ -12,11 +12,11 @@
 #define PICKS 16
 
 KERNEL WG(128) void f_mul(MulArgs a) { mul_all<Z4T, InQ8>(a, [&](int t, int r, f32 v) { a.y[(i64)(gidy() * 16 + t) * a.stride + r] = v * a.scale; }); }
-KERNEL WG(512) void f_mul_wide(MulArgs a) { mul_all<Z4T, InDown>(a, [&](int t, int r, f32 v) { a.y[(i64)(gidy() * 16 + t) * a.stride + r] = v * a.scale; }); }
-KERNEL WG(512) void f_ffn(MulArgs a) { ffn<Z4T>(a); }
+KERNEL WG(InDown::GROUP) void f_mul_wide(MulArgs a) { mul_all<Z4T, InDown>(a, [&](int t, int r, f32 v) { a.y[(i64)(gidy() * 16 + t) * a.stride + r] = v * a.scale; }); }
+KERNEL WG(InPair::GROUP) void f_ffn(MulArgs a) { ffn<Z4T>(a); }
 KERNEL WG(128) void f_mul_k4(MulArgs a) { mul_all<K4T, InQ8>(a, [&](int t, int r, f32 v) { a.y[(i64)(gidy() * 16 + t) * a.stride + r] = v * a.scale; }); }
-KERNEL WG(512) void f_mul_wide_k4(MulArgs a) { mul_all<K4T, InDown>(a, [&](int t, int r, f32 v) { a.y[(i64)(gidy() * 16 + t) * a.stride + r] = v * a.scale; }); }
-KERNEL WG(512) void f_ffn_k4(MulArgs a) { ffn<K4T>(a); }
+KERNEL WG(InDown::GROUP) void f_mul_wide_k4(MulArgs a) { mul_all<K4T, InDown>(a, [&](int t, int r, f32 v) { a.y[(i64)(gidy() * 16 + t) * a.stride + r] = v * a.scale; }); }
+KERNEL WG(InPair::GROUP) void f_ffn_k4(MulArgs a) { ffn<K4T>(a); }
 // The big model's head without its bend.
 KERNEL WG(256) void f_head(MulArgs a) { mul_all<Q8T, InHead>(a, [&](int t, int r, f32 v) { a.y[(i64)t * VOCAB_ROW + r] = v * a.scale; }); }
 KERNEL WG(256) void f_head_k4(MulArgs a) { mul_all<K4T, InHead>(a, [&](int t, int r, f32 v) { a.y[(i64)t * VOCAB_ROW + r] = v * a.scale; }); }
@@ -27,7 +27,7 @@ DEV u16 bf16_round(f32 v) { const u32 u = as_u32(v); return (u + 0x7FFFu + ((u >
 KERNEL WG(512) void f_mul_bf16(Bf16Args a) {
     LDS f32 red[16][16][16];
     const int l = tid(), wave = l >> 5, n = l & 31, r = n & 15, r0 = gid() * 16;
-    const f16* xp = a.x + (i64)(r < a.T ? r : a.T - 1) * a.K + fa_col(n, 0);
+    const f16* xp = a.x + (i64)(mm_lead(n, r) < a.T ? mm_lead(n, r) : a.T - 1) * a.K + fa_col(n, 0);
     const u16* wp = a.w + (i64)(r0 + r < a.N ? r0 + r : a.N - 1) * a.K + fa_col(n, 0);
     typedef u16 u16_op __attribute__((ext_vector_type(FA_OP)));
     f32x8 acc = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -43,6 +43,11 @@ KERNEL WG(512) void f_mul_bf16(Bf16Args a) {
             xv0 = *(const Operand*)(xp + nxt * 16);
             wv0 = *(const OperandB*)(wp + nxt * 16);
         }
+#if RDNA2                                                  // one exact product each, where matrix units need the input in two BF16 parts
+        const u16_op wb = __builtin_bit_cast(u16_op, wv);
+#pragma unroll
+        for (int j = 0; j < FA_OP; ++j) fmas_of((f32)xv[j], as_f32((u32)wb[j] << 16), acc);
+#else
         u16_op hi, lo;
 #pragma unroll
         for (int j = 0; j < FA_OP; ++j) {
@@ -52,6 +57,7 @@ KERNEL WG(512) void f_mul_bf16(Bf16Args a) {
         }
         acc = mmul_b(__builtin_bit_cast(OperandB, lo), wv, acc);
         acc = mmul_b(__builtin_bit_cast(OperandB, hi), wv, acc);
+#endif
     }
 #pragma unroll
     for (int i = 0; i < 8; ++i) red[wave][mm_token(0, n, i)][r] = acc[i];
@@ -215,11 +221,11 @@ KERNEL WG(128) void f_attn(LookArgs a) {
     f32 m = -3.4e38f, sum = 0;
 #pragma unroll 1
     for (int i0 = k0; i0 < nk; i0 += 16) {
-        const int s0 = i0 % a.ring, kp = i0 + r < nk ? s0 + r : s0;   // `ring` is a multiple of 16
+        const int s0 = i0 % a.ring, kp = i0 + mm_lead(n, r) < nk ? s0 + mm_lead(n, r) : s0;   // `ring` is a multiple of 16
         const f16* kr = a.k + ((i64)kp * DKEYS + kh) * HD + fa_col(n, 0);
         f32x8 sc = none;
 #pragma unroll
-        for (int s = 0; s < HD / 16; ++s) sc = mmul(*(const Operand*)(kr + s * 16), qo[s], sc);
+        for (int s = 0; s < HD / 16; ++s) sc = mmul_led(*(const Operand*)(kr + s * 16), qo[s], sc);
         f32 mx = -3.4e38f;
 #pragma unroll
         for (int i = 0; i < 8; ++i) { sc[i] = i0 + fa_row(n, i) < nk ? sc[i] * 0.08838834764831845f : -3.4e38f; mx = __builtin_fmaxf(mx, sc[i]); }
@@ -231,7 +237,11 @@ KERNEL WG(128) void f_attn(LookArgs a) {
         for (int i = 0; i < 8; ++i) { const f32 p = __ocml_exp_f32(sc[i] - mn); ps += p; pv[i] = (f16)(p * 16384.0f); }
         sum = sum * alpha + ps + as_f32(swap16(as_u32(ps)));
         m = mn;
+#if RDNA2
+        const Operand po = __builtin_bit_cast(Operand, lead(__builtin_bit_cast(Row16, turned(pv))));
+#else
         const Operand po = turned(pv);
+#endif
         f32 al[8];
 #pragma unroll
         for (int i = 0; i < 8; ++i) {                      // of the query in result place i
@@ -254,7 +264,7 @@ KERNEL WG(128) void f_attn(LookArgs a) {
             }
 #pragma unroll
             for (int i = 0; i < 8; ++i) acc[s][i] *= al[i];
-            acc[s] = mmul(po, __builtin_bit_cast(Operand, v4), acc[s]);
+            acc[s] = mmul_led(po, __builtin_bit_cast(Operand, v4), acc[s]);
         }
     }
     const i64 at = ((i64)sp * HEADS + head) * BLOCK;

@@ -12,7 +12,7 @@ services:
     # Pyroclast does not handle SIGTERM, and as process 1 it would ignore it: without this,
     # stopping waits 10 seconds and then kills it.
     init: true
-    # Host networking keeps Pyroclast's own default: it listens on 127.0.0.1 only.
+    # Host networking keeps Pyroclast's own default: it listens on 127.0.0.1 only. compose.bridge.yaml has the other way.
     network_mode: host
     devices:
       - /dev/kfd
@@ -34,6 +34,24 @@ services:
     memswap_limit: ${MEM_LIMIT:?set MEM_LIMIT, for example 54g}
     ulimits:
       memlock: -1
+    # /health answers 503 while the model loads and 200 once it is ready. bash can ask it by itself, without curl.
+    # Loading may take minutes from a slow drive: failures during start_period do not count.
+    healthcheck:
+      test:
+        - CMD
+        - bash
+        - -c
+        - >-
+          a=${BIND:-127.0.0.1}; if [ "$$a" = 0.0.0.0 ]; then a=127.0.0.1; fi;
+          IFS=, read -r p _ <<< "${PORT:-8083}";
+          exec 3<>"/dev/tcp/$$a/$$p" || exit 1;
+          printf 'GET /health HTTP/1.0\r\nHost: localhost\r\n\r\n' >&3;
+          read -r -t 5 _ code _ <&3;
+          [ "$$code" = 200 ]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30m
     command:
       - serve
       - --model
@@ -41,7 +59,7 @@ services:
       - --draft
       - "${DRAFT:-off}"
       - --eyes
-      - "off"
+      - "${EYES:-off}"
       - --ctx
       - "${CTX:-131072}"
       # Without --ram Pyroclast takes all free RAM but 1 GiB.
@@ -49,3 +67,7 @@ services:
       - "${RAM:?set RAM to the GiB of RAM it may use}"
       - --port
       - "${PORT:-8083}"
+      - --bind
+      - "${BIND:-127.0.0.1}"
+      - --hosts
+      - "${HOSTS:-}"

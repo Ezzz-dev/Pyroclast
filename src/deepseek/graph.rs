@@ -201,6 +201,8 @@ impl Engine {
     fn near_next(&mut self, _: &[u32], more: Option<usize>) { self.near.more = more; }
     /// Whether the state has all that the next tokens need.
     fn complete(&self) -> bool { !self.near.holes }
+    /// The newest state inside the chunk of `t` tokens that was just read, and how many tokens before the end it belongs.
+    fn inside(&self, _: usize) -> Option<(usize, Ptr)> { None }
     fn tokens_after(&self, _: usize) -> usize { self.near.after }
     /// Begins to fetch the rows of a chunk: those of the first layer, those of the second.
     fn near_chunk(&self, ids: &[u32]) -> [(Ptr, Arc<Fetched>); 2] {
@@ -224,9 +226,11 @@ impl Engine {
         if n == 0 { return; }
         // groups of 256 rows fetch the inputs half as often: faster for these two, on the chip it was measured on
         let tall = if t >= TALL && hip::gpu().chip == "gfx1100" && !hip::gpu().rdna4() && !hip::gpu().rdna2() { if kernel == self.k.p_mul_k && k == QR { Some(self.k.p_mul_k_tall) } else if kernel == self.k.p_outa { Some(self.k.p_outa_tall) } else { None } } else { None };
-        let (g, rows) = hip::tiles(t, if tall.is_some() { n.div_ceil(2) } else { n });
-        let (kernel, lanes) = tall.map_or((kernel, 128), |k| (k, 256));
-        self.main.launch(kernel, g, lanes, &PMulArgs { w, x, y, t: t as i32, k: k as i32, n: n as i32, stride: stride as i32, rows: rows as i32, pad: 0 });
+        // `tall` handles 128 tokens a group in 256 rows, the others 256 tokens in 128 rows: the weights are unpacked once for 256.
+        let (tok, rn) = if tall.is_some() { (128usize, n.div_ceil(2)) } else { (256usize, n) };
+        let (rb, tb) = (rn.div_ceil(128) as u32, t.div_ceil(tok) as u32);
+        let (g, rows) = if rb <= 2 * tb { ((rb, tb), true) } else { ((tb, rb), false) };
+        self.main.launch(tall.map_or(kernel, |k| k), g, 256, &PMulArgs { w, x, y, t: t as i32, k: k as i32, n: n as i32, stride: stride as i32, rows: rows as i32, pad: 0 });
     }
     fn gemv(&self, m: &Mat, x: Ptr, y: Ptr, t: usize) {
         let (k, th, stride) = match m.k { 5120 => (self.kt.d_mul_5120, 160, if m.n == VOCAB { LOGITS } else { m.n }), 6144 => (self.kt.d_mul_6144, 192, m.n), 8192 => (self.kt.d_mul_8192, 256, m.n), _ => unreachable!() };
@@ -384,8 +388,9 @@ impl Engine {
     }
     /// Guesses the tokens after `input`, all in one go, and keeps as many as are likely enough to be right together.
     /// Returns where the pass finds [input, guesses], and the guesses with the guesser's own confidence.
-    /// `luck`: what one divides the scores by, or 0 if the model's own draw is another; and the random number of each position's draw.
-    fn draft(&mut self, input: u32, most: usize, luck: (f32, [f32; ROWS])) -> (Ptr, Vec<(u32, f32)>) {
+    /// `luck`: how the model draws, and the random number of each position's draw. The guesser can use them where the draw simply adds a number to every score.
+    fn draft(&mut self, input: u32, most: usize, luck: (&Sampling, [f32; ROWS])) -> (Ptr, Vec<(u32, f32)>) {
+        let luck = (if draw_mode(luck.0) == 2 { 1.0 / luck.0.temp } else { 0.0 }, luck.1);
         let m = self.m.clone();
         let d = m.draft.as_ref().unwrap();
         self.stamp("drawing, and between passes");
@@ -437,6 +442,8 @@ impl Engine {
         }
         (gid, out)
     }
+    /// Tokens of a chunk from position `now` on, at most `t`: only Gemma must not cut a picture.
+    fn uncut(&self, _: usize, t: usize) -> usize { t }
     fn prompt_pairs(&mut self, _: &[u32], _: usize, _: usize) {}
     fn profile_decode(&mut self) { println!("no timings of single kernels for this model"); }
     pub fn profile_prefill(&mut self) {}
@@ -531,7 +538,7 @@ impl Engine {
             let seq = self.signal();
             self.flush();
             let (sc, u) = (&self.sc, self.sc.u + (full * H * 4) as Ptr);
-            s.launch(k.p_shared1, ((XM / 64) as u32, groups(n, 128)), 128, &PSharedArgs { w: blk.shared[0].w, x: sc.lat, y: sc.mid, t: n as i32, pad: 0 });
+            s.launch(k.p_shared1, ((XM / 64) as u32, groups(n, 256)), 256, &PSharedArgs { w: blk.shared[0].w, x: sc.lat, y: sc.mid, t: n as i32, pad: 0 });
             self.gemm(k.p_mul_k, blk.shared[1].w, (XM, H), sc.mid, u, n, H);
             self.stamp("shared expert");
             self.flush();

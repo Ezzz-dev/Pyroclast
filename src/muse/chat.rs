@@ -81,8 +81,8 @@ fn text(m: &J) -> Result<String, String> {
         Some(_) => Err("a message's content must be text or a list of parts".into()),
     }
 }
-/// The model's "reasoning strength"; 0: answer at once. A thought cannot be cut short here, so a budget in tokens (llama.cpp's page sends one:
-/// 512, 2048, 8192) only chooses the strength, and only if the request names no effort.
+/// The model's "reasoning strength"; 0: answer at once. A budget in tokens (llama.cpp's page sends one: 512, 2048, 8192) only chooses the
+/// strength, and only if the request names no effort. Without either the thoughts end in time for an answer (`answer_by` in grammar.rs).
 fn strength(body: &J) -> Result<usize, String> {
     let kw = |k: &str| body.get("chat_template_kwargs").and_then(|x| x.get(k));
     let set = body.get("reasoning_effort").or_else(|| body.get("reasoning").and_then(|r| r.get("effort"))).or_else(|| kw("reasoning_effort")).and_then(|e| e.str());

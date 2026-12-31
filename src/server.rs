@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -24,7 +24,7 @@ fn model_details(sh: &Shared) -> String {
     let input = if sh.sees.load(SeqCst) { "[\"text\",\"image\"]" } else { "[\"text\"]" };
     format!("{{\"id\":{},\"object\":\"model\",\"created\":0,\"owned_by\":\"pyroclast\",\"context_length\":{ctx},\"max_model_len\":{ctx},\"meta\":{{\"n_ctx\":{ctx}}},\"architecture\":{{\"input_modalities\":{input},\"output_modalities\":[\"text\"]}}}}", q(model(sh).0))
 }
-const KINDS: [(Family, &str); 4] = [(Family::Tekken, "nemochonk"), (Family::Qwen, "qwen4"), (Family::Muse, "muse"), (Family::DeepSeek, "deepseek")];
+const KINDS: [(Family, &str); 5] = [(Family::Tekken, "nemochonk"), (Family::Qwen, "qwen4"), (Family::Muse, "muse"), (Family::DeepSeek, "deepseek"), (Family::Gemma, "gemma")];
 fn kind(f: Family) -> usize { KINDS.iter().position(|k| k.0 == f).unwrap() }
 const MAX_BODY: usize = 256 << 20;
 const MAX_CONNECTIONS: usize = 64;
@@ -40,8 +40,12 @@ const IDLE: usize = 0;
 const READS: usize = 1;
 const WRITES: usize = 2;
 const WAITS: usize = 3;
+/// How words are drawn if a request does not say: --temp and --top-p, or None for what suits the model.
+#[derive(Clone, Copy, Default)]
+pub struct Drawn { pub temp: Option<f64>, pub top_p: Option<f64> }
 /// What the connections know about the engine.
 pub struct Shared {
+    drawn: Drawn,
     ready: OnceLock<(Arc<Tokenizer>, usize)>, // tokenizer and longest context, once the model is loaded
     vram_experts: AtomicUsize,
     all_experts: AtomicUsize,
@@ -52,13 +56,13 @@ pub struct Shared {
     lanes: [Lane; MOST_SLOTS],
     front: AtomicUsize, // the slot whose prompt is being read, or was last
     tokens: AtomicU64,
-    pp_tokens: AtomicU64,
-    pp_us: AtomicU64,
-    tg_tokens: AtomicU64,
-    tg_us: AtomicU64,
+    read_tokens: AtomicU64,
+    read_us: AtomicU64,
+    wrote_tokens: AtomicU64,
+    wrote_us: AtomicU64,
     cached: AtomicU64,
-    last_prompt: AtomicU64,
-    last_gen: AtomicU64,
+    just_read: AtomicU64,
+    just_wrote: AtomicU64,
     last: Mutex<String>,
     read: Mutex<(u64, f64)>, // tokens read and the milliseconds that took, counted after every portion of a prompt
     connections: AtomicUsize,
@@ -79,8 +83,8 @@ pub struct Shared {
     lan: Option<Mutex<Vec<Door>>>, // the doors to the network, which the page opens and closes; None: --bind has decided
 }
 impl Shared {
-    fn new(name: String, kind: usize, hosts: Vec<String>, https_host: Option<String>, ports: Vec<u16>, open: bool) -> Shared {
-        Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), reading: AtomicUsize::new(0), slots: AtomicUsize::new(1), lanes: Default::default(), front: AtomicUsize::new(0), tokens: AtomicU64::new(0), pp_tokens: AtomicU64::new(0), pp_us: AtomicU64::new(0), tg_tokens: AtomicU64::new(0), tg_us: AtomicU64::new(0), cached: AtomicU64::new(0), last_prompt: AtomicU64::new(0), last_gen: AtomicU64::new(0), last: Mutex::new("null".into()), read: Mutex::default(), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind), name, album: Album::default(), words: OnceLock::new(), asks: Mutex::default(), files: AtomicBool::new(false), hosts, https_host, ports, open: AtomicBool::new(open), lan: (!open).then(Mutex::default) }
+    fn new(name: String, kind: usize, hosts: Vec<String>, https_host: Option<String>, ports: Vec<u16>, open: bool, drawn: Drawn) -> Shared {
+        Shared { drawn, ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), reading: AtomicUsize::new(0), slots: AtomicUsize::new(1), lanes: Default::default(), front: AtomicUsize::new(0), tokens: AtomicU64::new(0), read_tokens: AtomicU64::new(0), read_us: AtomicU64::new(0), wrote_tokens: AtomicU64::new(0), wrote_us: AtomicU64::new(0), cached: AtomicU64::new(0), just_read: AtomicU64::new(0), just_wrote: AtomicU64::new(0), last: Mutex::new("null".into()), read: Mutex::default(), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind), name, album: Album::default(), words: OnceLock::new(), asks: Mutex::default(), files: AtomicBool::new(false), hosts, https_host, ports, open: AtomicBool::new(open), lan: (!open).then(Mutex::default) }
     }
     /// The slots as JSON; none with one slot, where the other numbers say it all.
     fn agents(&self) -> String {
@@ -153,7 +157,8 @@ fn progress_callback(sh: Arc<Shared>, slot: usize, to: Option<Sender<Event>>, to
 }
 #[derive(Clone)]
 /// drafted/accepted: tokens guessed ahead and kept (MTP head and repeated text together), llama.cpp's draft_n / draft_n_accepted.
-struct Report { finish: &'static str, prompt: usize, cached: usize, written: usize, thought: usize, drafted: usize, accepted: usize, read_ms: f64, write_ms: f64 }
+/// experts/there: experts the answer needed while it was written, and how many of them were in VRAM.
+struct Report { finish: &'static str, prompt: usize, cached: usize, written: usize, thought: usize, drafted: usize, accepted: usize, experts: u64, there: u64, read_ms: f64, write_ms: f64 }
 impl Report {
     fn usage(&self) -> String {
         format!("{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}}}}", self.prompt, self.written, self.prompt + self.written, self.cached)
@@ -161,13 +166,13 @@ impl Report {
     fn timings(&self) -> String {
         let rate = |n: usize, ms: f64| if ms > 0.0 { n as f64 / ms * 1000.0 } else { 0.0 };
         let read = self.prompt - self.cached;
-        format!("{{\"cache_n\":{},\"prompt_n\":{read},\"prompt_ms\":{:.1},\"prompt_per_second\":{:.1},\"predicted_n\":{},\"predicted_ms\":{:.1},\"predicted_per_second\":{:.1},\"draft_n\":{},\"draft_n_accepted\":{}}}",
-            self.cached, self.read_ms, rate(read, self.read_ms), self.written, self.write_ms, rate(self.written.saturating_sub(1), self.write_ms), self.drafted, self.accepted)
+        format!("{{\"cache_n\":{},\"prompt_n\":{read},\"prompt_ms\":{:.1},\"prompt_per_second\":{:.1},\"predicted_n\":{},\"predicted_ms\":{:.1},\"predicted_per_second\":{:.1},\"draft_n\":{},\"draft_n_accepted\":{},\"expert_n\":{},\"expert_n_vram\":{},\"thought_n\":{}}}",
+            self.cached, self.read_ms, rate(read, self.read_ms), self.written, self.write_ms, rate(self.written.saturating_sub(1), self.write_ms), self.drafted, self.accepted, self.experts, self.there, self.thought)
     }
 }
 
-/// What the server does besides answering. `turns`: how prompts and answers share the time with --slots. `keeper`: chats on the SSD.
-pub struct Extras { pub turns: Turns, pub keeper: Option<Keeper>, pub files: bool }
+/// What the server does besides answering. `turns`: how prompts and answers share the time with --slots. `keeper`: chats on the SSD. `progress`: how often it says how fast it is.
+pub struct Extras { pub turns: Turns, pub keeper: Option<Keeper>, pub files: bool, pub progress: Option<Duration> }
 /// While a prompt is read in portions, the others write on in between (--turns). Today's way favours the prompt.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Turns { Reading, Even, Writing }
@@ -186,13 +191,14 @@ pub struct Server { shared: Arc<Shared>, jobs: Receiver<Job> }
 
 impl Server {
     /// Takes the ports. Requests that come in while the model is loading wait for it.
-    pub fn open(ports: &[u16], family: Family, name: String, hosts: Vec<String>, https_host: Option<String>, bind: &str, lan: bool) -> Result<Server, String> {
+    pub fn open(ports: &[u16], family: Family, name: String, hosts: Vec<String>, https_host: Option<String>, bind: &str, lan: bool, drawn: Drawn) -> Result<Server, String> {
         // By default this PC only: nothing is reachable from the network. --bind and --lan lift that, and there is no password.
-        let ip: std::net::IpAddr = bind.parse().map_err(|e| format!("bind {bind}: {e}"))?;
+        let ip = bind.parse::<std::net::IpAddr>().map_err(|_| format!("--bind {bind}: this is not an IP address"))?;
         if !ip.is_loopback() { eprintln!("  warning: --bind {ip}: every device that reaches this address can use the model and read its answers; there is no password and no encryption"); }
-        let shared = Arc::new(Shared::new(name, kind(family), hosts, https_host, ports.to_vec(), !ip.is_loopback()));
+        let shared = Arc::new(Shared::new(name, kind(family), hosts, https_host, ports.to_vec(), !ip.is_loopback(), drawn));
         let (tx, jobs) = channel();
-        let open = ports.iter().map(|&p| TcpListener::bind((ip, p)).map_err(|e| format!("port {p}: {e}"))).collect::<Result<Vec<_>, _>>()?;
+        let mut open = vec![]; // all of them, before the first one answers
+        for &p in ports { open.push(TcpListener::bind((ip, p)).map_err(|e| format!("port {p}: {e}"))?); }
         for l in open { listen(l, shared.clone(), tx.clone(), None)?; }
         if lan { if let Err(why) = switch_lan(&shared, &tx, true) { eprintln!("  no LAN access: {why}"); } } // the model starts all the same
         Ok(Server { shared, jobs })
@@ -224,10 +230,22 @@ impl Server {
             self.shared.takes(0, job.ids.len());
             let (cb, shown) = console_progress(progress_callback(self.shared.clone(), 0, job.return_progress.then(|| job.to.clone()), job.ids.len(), None, 0.0, t), job.ids.len());
             e.set_progress(Some(cb));
-            let ((cached, _), texts) = std::thread::scope(|s| { let texts = s.spawn(|| sources.of(&tk, &job.ids)); (e.prepare(&job.ids), texts.join().unwrap_or_default()) });
+            let (prepared, texts) = std::thread::scope(|s| {
+                let texts = s.spawn(|| sources.of(&tk, &job.ids));
+                let _over = x.progress.map(|every| {         // the thread ends when this is dropped
+                    let (over, end) = sync_channel::<()>(0);
+                    let (n, pictures) = (job.ids.len(), job.seen);
+                    s.spawn(move || while end.recv_timeout(every) == Err(RecvTimeoutError::Timeout) {
+                        println!("{}   reading {n} tokens{}: {:.1} s", clock(), if pictures > 0 { format!(", {pictures} picture(s)") } else { String::new() }, t.elapsed().as_secs_f64());
+                    });
+                    over
+                });
+                (e.prepare(&job.ids), texts.join().unwrap_or_default())
+            });
             e.set_progress(None);
             if shown.load(Relaxed) { println!(); }
             self.shared.lanes[0].doing.store(IDLE, SeqCst); // with one slot this only says whether a prompt is being read
+            let (cached, _) = match prepared { Ok(x) => x, Err(x) => { println!("{} {x}", clock()); let _ = job.to.send(Event::Failed(x)); continue; } };
             e.sources(texts);
             let read_ms = t.elapsed().as_secs_f64() * 1000.0;
             // The engine leaves the last token for generation; close the bar at the full prompt length.
@@ -237,13 +255,13 @@ impl Server {
             let before = e.stats();
             let (first, max, sp) = (*job.ids.last().unwrap(), job.max, job.sp);
             let mut rules = job.rules.take();
-            let mut talk = Talk::new(job, &tk, cached, swapped, read_ms);
+            let mut talk = Talk::new(job, &tk, cached, swapped, read_ms, x.progress);
             {
                 let _d = Count::new(&self.shared.decoding);
                 e.generate(first, max, &sp, rules.as_mut(), &mut |id| talk.token(id, &tk, &self.shared));
             }
             let s = e.stats();
-            let told = Told { passes: s.passes - before.passes, guesses: s.guesses.saturating_sub(before.guesses), right: s.right.saturating_sub(before.right), lookups: s.lookups - before.lookups, cold: s.cold - before.cold };
+            let told = Told { passes: s.passes - before.passes, guesses: s.guesses.saturating_sub(before.guesses), right: s.right.saturating_sub(before.right), lookups: s.lookups - before.lookups, cold: s.cold - before.cold, fault: e.fault() };
             self.shared.vram_experts.store(e.vram_experts(), SeqCst);
             talk.end(told, rules.as_ref(), &self.shared, e.all_experts() > 0);
         }
@@ -331,32 +349,46 @@ impl Server {
             for p in reading.iter().filter(|p| go.contains(&p.slot)) { sh.lanes[p.slot].doing.store(READS, SeqCst); }
             // a portion of the newest prompt
             let mut portion = 0.0;
+            let mut failure = None;
             if let Some(p) = reading.last_mut().filter(|p| go.contains(&p.slot)) {
                 e.select(p.slot);
                 let (t, had) = (Instant::now(), e.tokens().len());
                 e.set_progress(Some(progress_callback(sh.clone(), p.slot, p.job.return_progress.then(|| p.job.to.clone()), p.job.ids.len(), p.cached, p.read_ms, t)));
-                let (cached, _, done) = e.read(&p.job.ids, if talks.is_empty() { ALONE } else { PORTION });
+                let read = e.read(&p.job.ids, if talks.is_empty() { ALONE } else { PORTION });
                 e.set_progress(None);
-                let from = if p.cached.is_none() { cached } else { had };
-                p.cached.get_or_insert(cached);
-                let now = e.tokens().len().min(p.job.ids.len());
-                sh.lanes[p.slot].read.store(now, SeqCst);
-                let read_ms = t.elapsed().as_secs_f64() * 1000.0;
-                p.read_ms += read_ms;
-                portion = read_ms;
-                sh.did_read(if done { p.job.ids.len() } else { now }.saturating_sub(from), read_ms);
-                if done && !p.job.cancel.load(SeqCst) {
-                    if p.job.return_progress { send_progress(&p.job.to, p.job.ids.len(), p.read_ms, p.cached.unwrap_or(cached), p.job.ids.len()); }
-                    let p = reading.pop().unwrap();
-                    e.begin(*p.job.ids.last().unwrap(), p.job.max, &p.job.sp);
-                    talks.push(Talking { talk: Talk::new(p.job, &tk, p.cached.unwrap(), p.swapped, p.read_ms), slot: p.slot, rules: p.rules, serial: p.serial, _d: Count::new(&sh.decoding) });
-                    talks.last_mut().unwrap().talk.slot = Some(p.slot);
-                    sh.lanes[p.slot].read.store(sh.lanes[p.slot].prompt.load(SeqCst), SeqCst);
-                    sh.lanes[p.slot].doing.store(WRITES, SeqCst);
-                    sh.reading.store(reading.len(), SeqCst);
-                    // whoever is waiting is read before all others write on: the next prompt may share this one's beginning
-                    if !waiting.is_empty() && talks.len() + reading.len() < e.slots() { pause.store(true, SeqCst); }
+                match read {
+                    Err(x) => failure = Some((x, p.slot)),
+                    Ok((cached, _, done)) => {
+                        let from = if p.cached.is_none() { cached } else { had };
+                        p.cached.get_or_insert(cached);
+                        let now = e.tokens().len().min(p.job.ids.len());
+                        sh.lanes[p.slot].read.store(now, SeqCst);
+                        let read_ms = t.elapsed().as_secs_f64() * 1000.0;
+                        p.read_ms += read_ms;
+                        portion = read_ms;
+                        sh.did_read(if done { p.job.ids.len() } else { now }.saturating_sub(from), read_ms);
+                        if done && !p.job.cancel.load(SeqCst) {
+                            if p.job.return_progress { send_progress(&p.job.to, p.job.ids.len(), p.read_ms, p.cached.unwrap_or(cached), p.job.ids.len()); }
+                            let p = reading.pop().unwrap();
+                            e.begin(*p.job.ids.last().unwrap(), p.job.max, &p.job.sp);
+                            talks.push(Talking { talk: Talk::new(p.job, &tk, p.cached.unwrap(), p.swapped, p.read_ms, x.progress), slot: p.slot, rules: p.rules, serial: p.serial, _d: Count::new(&sh.decoding) });
+                            talks.last_mut().unwrap().talk.slot = Some(p.slot);
+                            sh.lanes[p.slot].read.store(sh.lanes[p.slot].prompt.load(SeqCst), SeqCst);
+                            sh.lanes[p.slot].doing.store(WRITES, SeqCst);
+                            sh.reading.store(reading.len(), SeqCst);
+                            // whoever is waiting is read before all others write on: the next prompt may share this one's beginning
+                            if !waiting.is_empty() && talks.len() + reading.len() < e.slots() { pause.store(true, SeqCst); }
+                        }
+                    }
                 }
+            }
+            if let Some((x, slot)) = failure {
+                println!("{} {x}", clock());
+                let p = reading.pop().unwrap();
+                let _ = e.finish(slot);
+                sh.lanes[slot].doing.store(IDLE, SeqCst);
+                sh.reading.store(reading.len(), SeqCst);
+                let _ = p.job.to.send(Event::Failed(x));
             }
 
             // the answers
@@ -406,18 +438,35 @@ impl Job {
     /// NemoChonk without thoughts: the empty thought that starts this answer is not part of the chat afterwards.
     fn passing(&self, tk: &Tokenizer) -> usize { if tk.family == Family::Tekken && self.ids.ends_with(&[tk.c.think, tk.c.think_end]) { 2 } else { 0 } }
 }
+/// The lines of `--progress` while an answer is written: the speed since the last one, and since the first token.
+struct Pace { every: Option<Duration>, first: Instant, last: Instant, had: usize }
+impl Pace {
+    fn new(every: Option<Duration>, now: Instant) -> Pace { Pace { every, first: now, last: now, had: 1 } }
+    /// `n`: tokens so far. The first one starts the clock.
+    fn tick(&mut self, now: Instant, n: usize, thinking: bool) -> Option<String> {
+        let every = self.every?;
+        if n <= 1 { *self = Pace::new(self.every, now); return None; }
+        let t = now.saturating_duration_since(self.last);
+        if t < every { return None; }
+        let all = now.saturating_duration_since(self.first).as_secs_f64();
+        let line = format!("wrote {n:>5} tokens | {:5.1} tok/s (avg {:5.1}) | {all:5.1} s{}", (n - self.had) as f64 / t.as_secs_f64(), (n - 1) as f64 / all, if thinking { " (thinking)" } else { "" });
+        (self.last, self.had) = (now, n);
+        Some(line)
+    }
+}
 /// An answer that is being written, as its reader sees it.
-struct Talk { job: Job, a: Answer, muse: bool, slot: Option<usize>, cached: usize, swapped: bool, pictures: usize, read_ms: f64, n: usize, over: bool, first: Instant, thinking: bool, thought: usize, out: Vec<Piece>, wrote: Vec<u32>, said: (String, String, Vec<(String, String)>) }
+struct Talk { pace: Pace, job: Job, a: Answer, muse: bool, slot: Option<usize>, cached: usize, swapped: bool, pictures: usize, read_ms: f64, n: usize, over: bool, first: Instant, thinking: bool, thought: usize, out: Vec<Piece>, wrote: Vec<u32>, said: (String, String, Vec<(String, String)>) }
 impl Talk {
-    fn new(mut job: Job, tk: &Tokenizer, cached: usize, swapped: bool, read_ms: f64) -> Talk {
+    fn new(mut job: Job, tk: &Tokenizer, cached: usize, swapped: bool, read_ms: f64, progress: Option<Duration>) -> Talk {
         let (stops, tools, schemas) = (std::mem::take(&mut job.stops), std::mem::take(&mut job.tools), std::mem::take(&mut job.schemas));
         let a = match tk.family {
             Family::Qwen => Answer::qwen(&job.start, stops, job.one_call, tools, schemas, job.begun.contains(&tk.c.think) && !job.begun.contains(&tk.c.think_end)),
             Family::Muse => Answer::muse(&job.start, stops, job.one_call, tools, schemas, crate::muse::chat::within(&job.ids)),
             Family::DeepSeek => Answer::deepseek(&job.start, stops, job.one_call, tools, schemas, job.ids.last() == Some(&tk.c.think)),
+            Family::Gemma => Answer::gemma(&job.start, stops, job.one_call, tools, schemas, job.begun.contains(&tk.c.think)),
             Family::Tekken => Answer::new(&job.start, stops, job.one_call, tools),
         };
-        Talk { a, muse: tk.family == Family::Muse, slot: None, cached, swapped, pictures: job.seen, read_ms, n: 0, over: false, first: Instant::now(), thinking: within_thought(&job.ids, &job.begun, tk), thought: 0, out: vec![], wrote: std::mem::take(&mut job.begun), said: Default::default(), job }
+        Talk { pace: Pace::new(progress, Instant::now()), a, muse: tk.family == Family::Muse, slot: None, cached, swapped, pictures: job.seen, read_ms, n: 0, over: false, first: Instant::now(), thinking: within_thought(&job.ids, &job.begun, tk), thought: 0, out: vec![], wrote: std::mem::take(&mut job.begun), said: Default::default(), job }
     }
     /// Takes the next token. Whether the answer goes on.
     fn token(&mut self, id: u32, tk: &Tokenizer, sh: &Shared) -> bool {
@@ -429,6 +478,7 @@ impl Talk {
         self.over = !self.a.token(id, tk.bytes(id), tk.is_special(id), &mut self.out);
         if id != tk.c.eos { self.wrote.push(id); }
         if self.muse { match self.out.last() { Some(Piece::Think(_)) => self.thinking = true, Some(_) => self.thinking = false, None => {} } if self.thinking { self.thought += 1; } } // it has no marks around its thoughts
+        if self.pace.every.is_some() { if let Some(line) = self.pace.tick(Instant::now(), self.n, self.thinking) { println!("{}   {}{line}", clock(), self.slot.map_or(String::new(), |s| format!("[{s}] "))); } }
         for p in &self.out { match p { Piece::Think(t) => self.said.0 += t, Piece::Text(t) => self.said.1 += t, Piece::Call { name, args } => self.said.2.push((name.clone(), args.clone())) } }
         for p in self.out.drain(..) { if self.job.to.send(Event::Piece(p)).is_err() { self.job.cancel.store(true, SeqCst); } }
         !self.over && !self.job.cancel.load(Relaxed)
@@ -436,23 +486,24 @@ impl Talk {
     /// The last pieces, the numbers, and a line for the window.
     fn end(mut self, told: Told, rules: Option<&Rules>, sh: &Shared, experts: bool) {
         let (n, job) = (self.n, &self.job);
-        if !self.over { self.a.finish(&mut self.out); for p in self.out.drain(..) { let _ = job.to.send(Event::Piece(p)); } }
+        if !self.over && told.fault.is_none() { self.a.finish(&mut self.out); for p in self.out.drain(..) { let _ = job.to.send(Event::Piece(p)); } }
         if self.a.ended && job.start == prompt::Start::Text { sh.memory.lock().unwrap().add(prompt::meaning(&self.said.0, &self.said.1, self.said.2.iter().map(|c| (c.0.as_str(), c.1.clone()))), self.wrote); }
-        let finish = if !self.over { "length" } else if self.a.calls > 0 { "tool_calls" } else { "stop" };
-        let r = Report { finish, prompt: job.ids.len(), cached: self.cached, written: n, thought: self.thought, drafted: told.guesses as usize, accepted: told.right as usize, read_ms: self.read_ms, write_ms: self.first.elapsed().as_secs_f64() * 1000.0 };
+        let finish = if told.fault.is_some() { "broken off" } else if !self.over { "length" } else if self.a.calls > 0 { "tool_calls" } else { "stop" };
+        let r = Report { finish, prompt: job.ids.len(), cached: self.cached, written: n, thought: self.thought, drafted: told.guesses as usize, accepted: told.right as usize, experts: told.lookups, there: told.lookups.saturating_sub(told.cold), read_ms: self.read_ms, write_ms: self.first.elapsed().as_secs_f64() * 1000.0 };
         *sh.last.lock().unwrap() = r.timings();
-        sh.pp_tokens.fetch_add((r.prompt - r.cached) as u64, Relaxed);
-        sh.pp_us.fetch_add((r.read_ms * 1000.0) as u64, Relaxed);
-        sh.tg_tokens.fetch_add(r.written as u64, Relaxed); // together with their time, or a rate made of both would jump
-        sh.tg_us.fetch_add((r.write_ms * 1000.0) as u64, Relaxed);
+        sh.read_tokens.fetch_add((r.prompt - r.cached) as u64, Relaxed);
+        sh.read_us.fetch_add((r.read_ms * 1000.0) as u64, Relaxed);
+        sh.wrote_tokens.fetch_add(r.written as u64, Relaxed); // together with their time, or a rate made of both would jump
+        sh.wrote_us.fetch_add((r.write_ms * 1000.0) as u64, Relaxed);
         sh.cached.fetch_add(r.cached as u64, Relaxed);
-        sh.last_prompt.store((r.prompt - r.cached) as u64, Relaxed);
-        sh.last_gen.store(r.written as u64, Relaxed);
-        println!("{} {}read {} of {} tokens in {:.2} s{} | wrote {n} at {:.1} tok/s, {:.2} per pass{}{}{} | {}", clock(), self.slot.map_or(String::new(), |s| format!("[{s}] ")), r.prompt - r.cached, r.prompt, r.read_ms / 1000.0,
+        sh.just_read.store((r.prompt - r.cached) as u64, Relaxed);
+        sh.just_wrote.store(r.written as u64, Relaxed);
+        println!("{} {}read {} of {} tokens in {:.2} s{}{} | wrote {n} at {:.1} tok/s, {:.2} per pass{}{}{} | {}", clock(), self.slot.map_or(String::new(), |s| format!("[{s}] ")), r.prompt - r.cached, r.prompt, r.read_ms / 1000.0,
+            if self.pace.every.is_some() && r.prompt > r.cached { format!(" ({:.0} tok/s)", (r.prompt - r.cached) as f64 / (r.read_ms / 1000.0).max(1e-9)) } else { String::new() },
             if self.swapped { " (conversation restored)" } else { "" }, n.saturating_sub(1) as f64 / (r.write_ms / 1000.0).max(1e-9), n as f64 / told.passes.max(1) as f64,
             if experts { format!(", {:.0}% of experts in VRAM", 100.0 * (1.0 - told.cold as f64 / told.lookups.max(1) as f64)) } else { String::new() },
-            if self.pictures > 0 { format!(" | {} picture(s)", self.pictures) } else { String::new() }, rules.map_or(String::new(), |r| format!(" | {}, {} tokens redrawn", if r.free { "limited thought" } else { "JSON" }, r.redrawn)), if job.cancel.load(SeqCst) { "cancelled" } else { finish });
-        let _ = job.to.send(Event::Done(r));
+            if self.pictures > 0 { format!(" | {} picture(s)", self.pictures) } else { String::new() }, rules.map_or(String::new(), |r| r.told()), if job.cancel.load(SeqCst) { "cancelled" } else { finish });
+        let _ = job.to.send(match told.fault { Some(why) => Event::Failed(why.into()), None => Event::Done(r) });
     }
 }
 
@@ -633,20 +684,11 @@ fn serve(mut s: TcpStream, sh: &Arc<Shared>, jobs: &Sender<Job>) -> std::io::Res
                 let b = format!("{{\"active\":{},\"decoding\":{},\"slots\":{},\"queued\":{},\"agents\":[{}],\"prompt\":{},\"tokens_total\":{},\"read\":[{},{:.1}],\"last\":{},\"learnt\":{},\"now\":{:.3}}}", sh.active.load(SeqCst), sh.decoding.load(SeqCst), sh.slots.load(SeqCst), sh.queued(), sh.agents(), sh.prompt(), sh.tokens.load(SeqCst), r.0, r.1, sh.last.lock().unwrap(), Some(crate::habit::SHOWN.lock().unwrap().as_str()).filter(|x| !x.is_empty()).unwrap_or("null"), now());
                 reply(&mut s, Some(&rq), 200, &b)?
             }
-            ("GET", "/status") => {
-                // Strata-shaped liveness+activity for watchers like the hub tracker: busy/phase plus the last request sizes.
-                let (act, dec) = (sh.active.load(SeqCst), sh.decoding.load(SeqCst));
-                let phase = if dec > 0 { "decode" } else if act > 0 { "prefill" } else { "idle" };
-                let b = format!("{{\"busy\":{},\"queued\":{},\"running\":{},\"slots\":{},\"phase\":\"{phase}\",\"prompt_tokens\":{},\"generated\":{},\"model\":\"{}\"}}",
-                    act > 0, sh.queued(), act - sh.queued().min(act), sh.slots.load(SeqCst), sh.last_prompt.load(SeqCst), sh.last_gen.load(SeqCst), model(sh).0);
-                reply(&mut s, Some(&rq), 200, &b)?
-            }
+            ("GET", "/status") => reply(&mut s, Some(&rq), 200, &status(sh))?,
             ("GET", "/metrics") => {
-                // Prometheus text under the llama.cpp counter names: the hub tracker turns deltas into pp/tg rates.
-                let (pp_t, pp_us, tg_us, ca, tk, act) = (sh.pp_tokens.load(SeqCst), sh.pp_us.load(SeqCst), sh.tg_us.load(SeqCst), sh.cached.load(SeqCst), sh.tg_tokens.load(SeqCst), sh.active.load(SeqCst));
-                let b = format!("# HELP llamacpp:prompt_tokens_total Prompt tokens processed.\n# TYPE llamacpp:prompt_tokens_total counter\nllamacpp:prompt_tokens_total {pp_t}\n# HELP llamacpp:prompt_seconds_total Seconds spent processing prompts.\n# TYPE llamacpp:prompt_seconds_total counter\nllamacpp:prompt_seconds_total {:.3}\n# HELP llamacpp:tokens_predicted_total Tokens generated.\n# TYPE llamacpp:tokens_predicted_total counter\nllamacpp:tokens_predicted_total {tk}\n# HELP llamacpp:tokens_predicted_seconds_total Seconds spent generating.\n# TYPE llamacpp:tokens_predicted_seconds_total counter\nllamacpp:tokens_predicted_seconds_total {:.3}\n# HELP llamacpp:prompt_tokens_cached_total Prompt tokens served from cache.\n# TYPE llamacpp:prompt_tokens_cached_total counter\nllamacpp:prompt_tokens_cached_total {ca}\n# HELP llamacpp:requests_processing Requests in flight.\n# TYPE llamacpp:requests_processing gauge\nllamacpp:requests_processing {}\n# HELP llamacpp:requests_deferred Requests waiting for a slot.\n# TYPE llamacpp:requests_deferred gauge\nllamacpp:requests_deferred {}\n", pp_us as f64 / 1e6, tg_us as f64 / 1e6, act - sh.queued().min(act), sh.queued());
-                let keep = rq.keep;
-                s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n{b}", b.len(), if keep { "keep-alive" } else { "close" }).as_bytes())?
+                let b = metrics(sh);
+                let after = if rq.keep { "keep-alive" } else { "close" };
+                write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\nConnection: {after}\r\n\r\n{b}", b.len())?
             }
             ("GET", "/models") => {
                 reply(&mut s, Some(&rq), 200, &format!("{{\"object\":\"list\",\"data\":[{}]}}", model_details(sh)))?
@@ -701,27 +743,53 @@ fn form(b: &J) -> Result<Option<Option<J>>, String> {
     }
 }
 
+/// For programs that watch the server, in the form that Strata has: whether it works, on what, and how long the last request was.
+fn status(sh: &Shared) -> String {
+    let (busy, waiting) = (sh.active.load(SeqCst), sh.queued());
+    let phase = match (busy, sh.decoding.load(SeqCst)) { (0, 0) => "idle", (_, 0) => "prefill", _ => "decode" };
+    format!("{{\"busy\":{},\"queued\":{waiting},\"running\":{},\"slots\":{},\"phase\":\"{phase}\",\"prompt_tokens\":{},\"generated\":{},\"model\":\"{}\"}}",
+        busy > 0, busy.saturating_sub(waiting), sh.slots.load(SeqCst), sh.just_read.load(SeqCst), sh.just_wrote.load(SeqCst), model(sh).0)
+}
+/// The counters for Prometheus, under llama.cpp's names, because dashboards know those.
+fn metrics(sh: &Shared) -> String {
+    let count = |n: &AtomicU64| n.load(SeqCst).to_string();
+    let seconds = |us: &AtomicU64| format!("{:.3}", us.load(SeqCst) as f64 / 1e6);
+    let (busy, waiting) = (sh.active.load(SeqCst), sh.queued());
+    [("prompt_tokens_total", "counter", "Tokens read from prompts.", count(&sh.read_tokens)),
+     ("prompt_seconds_total", "counter", "Time spent reading them.", seconds(&sh.read_us)),
+     ("tokens_predicted_total", "counter", "Tokens written.", count(&sh.wrote_tokens)),
+     ("tokens_predicted_seconds_total", "counter", "Time spent writing them.", seconds(&sh.wrote_us)),
+     ("prompt_tokens_cached_total", "counter", "Tokens of prompts that were still known from before.", count(&sh.cached)),
+     ("requests_processing", "gauge", "Requests being worked on.", busy.saturating_sub(waiting).to_string()),
+     ("requests_deferred", "gauge", "Requests that wait for their turn.", waiting.to_string())]
+        .iter().map(|(name, kind, what, value)| format!("# HELP llamacpp:{name} {what}\n# TYPE llamacpp:{name} {kind}\nllamacpp:{name} {value}\n")).collect()
+}
+/// How words are drawn: as the client says, and what it leaves out as `drawn` or else `prompt::advised` has it.
+fn sampling(b: &J, family: Family, thinks: bool, drawn: Drawn) -> Result<Sampling, String> {
+    // `repeat_penalty` is llama.cpp's name and looks back 64 tokens, `repetition_penalty` is vLLM's and looks at everything
+    let all = b.get("repeat_penalty").is_none() && b.get("repetition_penalty").is_some();
+    let back = number(b, "repeat_last_n", if all { -1.0 } else { 64.0 }, -1.0, 1e9)?;
+    let penalty = Penalty {
+        repeat: if back == 0.0 { 1.0 } else { number(b, if all { "repetition_penalty" } else { "repeat_penalty" }, 1.0, 0.1, 10.0)? as f32 },
+        window: if back < 1.0 { 1 << 16 } else { (back as usize).min(1 << 16) },
+        frequency: number(b, "frequency_penalty", 0.0, -2.0, 2.0)? as f32, presence: number(b, "presence_penalty", 0.0, -2.0, 2.0)? as f32,
+    };
+    let fresh = now().to_bits() ^ 0x5DEE_CE66_D1CE_4E5B;
+    let (temp, top_p, min_p, top_k) = prompt::advised(family, thinks);
+    let (temp, top_p) = (drawn.temp.unwrap_or(temp), drawn.top_p.unwrap_or(top_p));
+    Ok(Sampling {
+        temp: number(b, "temperature", temp, 0.0, 10.0)? as f32, top_p: number(b, "top_p", top_p, 0.0, 1.0)?.max(1e-6) as f32,
+        min_p: number(b, "min_p", min_p, 0.0, 1.0)? as f32, top_k: number(b, "top_k", top_k, -1.0, 1e9)?.max(0.0) as i32,
+        seed: b.get("seed").and_then(|s| s.num()).map_or(fresh, |s| s as i64 as u64), penalty,
+    })
+}
+
 type Plan = (prompt::Prompt, Sampling, Vec<String>, usize, Option<Rules>);
 fn plan(b: &J, tk: &Arc<Tokenizer>, ctx: usize, sh: &Shared) -> Result<Plan, (&'static str, String)> {
     let bad = |e: String| ("invalid_request_error", e);
     if b.get("n").and_then(|n| n.num()).is_some_and(|n| n != 1.0) { return Err(bad("only n = 1 is supported".into())); }
     let form = form(b).map_err(bad)?;
-    // `repeat_penalty` is llama.cpp's name and looks back 64 tokens, `repetition_penalty` is vLLM's and looks at everything
-    let all = b.get("repeat_penalty").is_none() && b.get("repetition_penalty").is_some();
-    let back = number(b, "repeat_last_n", if all { -1.0 } else { 64.0 }, -1.0, 1e9).map_err(bad)?;
-    let penalty = Penalty {
-        repeat: if back == 0.0 { 1.0 } else { number(b, if all { "repetition_penalty" } else { "repeat_penalty" }, 1.0, 0.1, 10.0).map_err(bad)? as f32 },
-        window: if back < 1.0 { 1 << 16 } else { (back as usize).min(1 << 16) },
-        frequency: number(b, "frequency_penalty", 0.0, -2.0, 2.0).map_err(bad)? as f32, presence: number(b, "presence_penalty", 0.0, -2.0, 2.0).map_err(bad)? as f32,
-    };
-    let fresh = now().to_bits() ^ 0x5DEE_CE66_D1CE_4E5B;
-    // what the makers of the model recommend
-    let (temp, top_p, min_p, top_k) = match tk.family { Family::Qwen => (1.0, 0.95, 0.0, 20.0), Family::Muse => (1.0, 0.95, 0.0, 64.0), Family::DeepSeek => (1.0, 1.0, 0.0, 0.0), Family::Tekken => (0.7, 0.95, 0.005, 0.0) };
-    let sp = Sampling {
-        temp: number(b, "temperature", temp, 0.0, 10.0).map_err(bad)? as f32, top_p: number(b, "top_p", top_p, 0.0, 1.0).map_err(bad)?.max(1e-6) as f32,
-        min_p: number(b, "min_p", min_p, 0.0, 1.0).map_err(bad)? as f32, top_k: number(b, "top_k", top_k, -1.0, 1e9).map_err(bad)?.max(0.0) as i32,
-        seed: b.get("seed").and_then(|s| s.num()).map_or(fresh, |s| s as i64 as u64), penalty,
-    };
+    let sp = sampling(b, tk.family, prompt::thinks(b, tk), sh.drawn).map_err(bad)?;
     let stops: Vec<String> = match b.get("stop") { Some(J::Str(s)) => vec![s.clone()], Some(J::Arr(a)) => a.iter().filter_map(|s| s.str()).map(|s| s.to_string()).collect(), _ => vec![] };
     let look = |url: &str| sh.album.get(Kind::for_model(tk.family), url);
     let p = prompt::build(b, tk, &sh.memory.lock().unwrap(), if sh.sees.load(SeqCst) { Some(&look) } else { None }).map_err(bad)?;
@@ -739,7 +807,7 @@ fn plan(b: &J, tk: &Arc<Tokenizer>, ctx: usize, sh: &Shared) -> Result<Plan, (&'
             let words = sh.words.get_or_init(|| Arc::new(Words::new(tk.clone()))).clone();
             // some models have line breaks after these marks, so what the chat code has begun counts as well
             let (thought, over) = (p.begun.contains(&tk.c.think), p.begun.contains(&tk.c.think_end));
-            let r = Rules::new(schema.as_ref(), words, !over && !p.ids.ends_with(&[tk.c.think, tk.c.think_end]), !p.tools.is_empty()).map_err(|e| bad(format!("response_format: {e}")))?;
+            let r = Rules::new(schema.as_ref(), words, !over && !p.ids.ends_with(&[tk.c.think, tk.c.think_end]) && (tk.family != Family::Gemma || p.ids.last() != Some(&tk.c.think_end)), !p.tools.is_empty()).map_err(|e| bad(format!("response_format: {e}")))?;
             Some(if thought && !over || p.ids.last() == Some(&tk.c.think) { r.thinking() } else { r })
         }
         _ => None,
@@ -759,9 +827,17 @@ fn plan(b: &J, tk: &Arc<Tokenizer>, ctx: usize, sh: &Shared) -> Result<Plan, (&'
         }
         (r, None) => r,
     };
+    let max = match b.get("max_completion_tokens").or(b.get("max_tokens")) { None => usize::MAX, Some(v) => v.num().filter(|&n| n >= 1.0).ok_or_else(|| bad("'max_tokens' must be at least 1".into()))? as usize };
+    // nobody has said how long the model may think: its thoughts must not take all of `max_tokens`, or there is no answer (#141)
+    let begun = tk.family == Family::Muse && crate::muse::chat::within(&p.ids); // Muse's answer has begun already
+    let rules = if max == usize::MAX || !prompt::thoughts_open(b) || rules.is_none() && (begun || p.start != prompt::Start::Text) { rules } else {
+        let r = match rules { Some(r) => r, None => Rules::open(tk.clone(), &p.tools, within_thought(&p.ids, &p.begun, tk)).map_err(bad)? };
+        Some(r.answer_by(prompt::thoughts_until(max)))
+    };
+    // NemoChonk at `max` may begin to think in the middle of a call that it has to make, and the call would be lost
+    let rules = if tk.family == Family::Tekken && p.start != prompt::Start::Text { Some(match rules { Some(r) => r, None => Rules::open(tk.clone(), &p.tools, false).map_err(bad)? }.no_thoughts()) } else { rules };
     // room for at least a short answer; the wording is the one clients know from llama.cpp
     if p.ids.len() + 64 > ctx { return Err(("exceed_context_size_error", format!("request ({} tokens) exceeds the available context size ({ctx} tokens), try increasing it", p.ids.len()))); }
-    let max = match b.get("max_completion_tokens").or(b.get("max_tokens")) { None => usize::MAX, Some(v) => v.num().filter(|&n| n >= 1.0).ok_or_else(|| bad("'max_tokens' must be at least 1".into()))? as usize };
     Ok((p, sp, stops.into_iter().filter(|s| !s.is_empty()).collect(), max, rules))
 }
 
@@ -921,23 +997,64 @@ fn whole(s: &mut TcpStream, rq: &Request, ev: &Receiver<Event>, id: &str, made: 
 
 #[cfg(test)]
 mod tests {
-    use super::{progress_advances, progress_callback, progress_chunk, welcome, Event, Progress, Report, Shared};
+    use super::{progress_advances, progress_callback, progress_chunk, welcome, Event, Pace, Progress, Report, Shared};
     use std::sync::{mpsc::channel, Arc};
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
+    #[test]
+    fn progress_tells_the_last_and_the_average_speed() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut p = Pace::new(Some(Duration::from_secs(2)), t0);
+        assert!(p.tick(at(10), 1, true).is_none()); // reading took 10 s, which are not counted
+        assert!(p.tick(at(11), 100, true).is_none());
+        let line = p.tick(at(12), 301, true).unwrap();
+        assert!(line.contains("301 tokens") && line.contains("150.0 tok/s (avg 150.0)") && line.contains("(thinking)"), "{line}");
+        assert!(p.tick(at(13), 380, false).is_none());
+        let line = p.tick(at(14), 461, false).unwrap();
+        assert!(line.contains("461 tokens") && line.contains(" 80.0 tok/s (avg 115.0)") && !line.contains("(thinking)"), "{line}");
+        assert!(Pace::new(None, t0).tick(at(9), 500, false).is_none());
+    }
 
     #[test]
     fn turns_share_the_time() {
-        use super::{Duration, Turns, WRITING};
+        use super::{Turns, WRITING};
         assert_eq!(Turns::Reading.writes(600.0), WRITING);
         assert_eq!((Turns::Even.writes(600.0), Turns::Writing.writes(600.0)), (Duration::from_millis(600), Duration::from_millis(1200)));
         assert_eq!(Turns::Writing.writes(0.0), WRITING);
         assert!(Turns::parse("even") == Ok(Turns::Even) && Turns::parse("both").is_err());
     }
 
+    /// The makers' values only fill in what the client leaves out.
+    #[test]
+    fn words_are_drawn_as_recommended() {
+        use super::{sampling, Family, J};
+        let with = |b: &str, f, thinks, drawn| { let s = sampling(&J::parse(b).unwrap(), f, thinks, drawn).unwrap(); (s.temp, s.top_p, s.min_p, s.top_k) };
+        let ask = |b: &str, f, thinks| with(b, f, thinks, Default::default());
+        // --temp and --top-p take the place of a model's own values, not of what a request says
+        let mine = super::Drawn { temp: Some(1.0), top_p: Some(1.0) };
+        let (own, given) = (with("{}", Family::Tekken, true, mine), with(r#"{"temperature":0.25,"top_p":0.5}"#, Family::Tekken, true, mine));
+        assert_eq!((own.0, own.1, given.0, given.1), (1.0, 1.0, 0.25, 0.5));
+        assert_eq!((own.2, own.3), { let a = ask("{}", Family::Tekken, true); (a.2, a.3) });
+        for (f, thinks, want) in [(Family::Tekken, true, (0.7, 0.95, 0.005, 0)), (Family::Qwen, true, (1.0, 0.95, 0.0, 20)), (Family::Qwen, false, (0.7, 0.8, 0.0, 20)), (Family::Muse, true, (1.0, 0.95, 0.0, 64)), (Family::DeepSeek, true, (1.0, 1.0, 0.0, 0)), (Family::Gemma, true, (1.0, 0.95, 0.0, 64))] {
+            assert_eq!(ask("{}", f, thinks), want);
+            assert_eq!(ask(r#"{"temperature": null, "top_p": null}"#, f, thinks), want);
+            assert_eq!(ask(r#"{"temperature": 0.25, "top_p": 0.5, "min_p": 0.125, "top_k": 7}"#, f, thinks), (0.25, 0.5, 0.125, 7));
+            assert_eq!(ask(r#"{"temperature": 0}"#, f, thinks), (0.0, want.1, want.2, want.3));
+        }
+    }
+    #[test]
+    fn whether_the_model_thinks() {
+        use super::{prompt::thinks, Family, J};
+        let tk = crate::tok::Tokenizer::toy(Family::Qwen, &[]);
+        for (b, want) in [("{}", true), (r#"{"reasoning_effort": "low"}"#, true), (r#"{"reasoning_effort": "none"}"#, false), (r#"{"chat_template_kwargs": {"enable_thinking": false}}"#, false), (r#"{"reasoning_budget_tokens": 0}"#, false), (r#"{"reasoning_budget_tokens": 50}"#, true)] {
+            assert_eq!(thinks(&J::parse(b).unwrap(), &tk), want, "{b}");
+        }
+    }
+
     #[test]
     fn idle_stream_comments_restart_after_each_write() {
-        use super::{write_sse, Instant, KEEPALIVE};
+        use super::{write_sse, KEEPALIVE};
         let start = Instant::now();
         let mut sent = Some(start);
         let mut out = vec![];
@@ -952,7 +1069,7 @@ mod tests {
 
     #[test]
     fn no_comments_for_json_and_failed_writes_do_not_reset_the_timer() {
-        use super::{write_sse, Instant, KEEPALIVE};
+        use super::{write_sse, KEEPALIVE};
         let start = Instant::now();
         let mut full: &mut [u8] = &mut [];
         write_sse(&mut full, &mut None, b"", start + KEEPALIVE).unwrap();
@@ -963,10 +1080,11 @@ mod tests {
 
     #[test]
     fn timings_carries_draft_tokens() {
-        let r = Report { finish: "stop", prompt: 100, cached: 40, written: 30, thought: 0, drafted: 12, accepted: 7, read_ms: 50.0, write_ms: 200.0 };
+        let r = Report { finish: "stop", prompt: 100, cached: 40, written: 30, thought: 0, drafted: 12, accepted: 7, experts: 400, there: 390, read_ms: 50.0, write_ms: 200.0 };
         let t = r.timings();
         assert!(t.contains("\"draft_n\":12"), "{t}");
         assert!(t.contains("\"draft_n_accepted\":7"), "{t}");
+        assert!(t.contains("\"expert_n\":400,\"expert_n_vram\":390"), "{t}");
         assert!(t.contains("\"predicted_per_second\""), "{t}");
     }
 
@@ -988,7 +1106,7 @@ mod tests {
     #[test]
     fn progress_callback_keeps_the_original_cache() {
         let (tx, rx) = channel();
-        let sh = Arc::new(Shared::new("x".into(), 0, vec![], None, vec![], false));
+        let sh = Arc::new(Shared::new("x".into(), 0, vec![], None, vec![], false, Default::default()));
         assert_eq!(sh.prompt(), "null");
         sh.takes(2, 100);
         let mut f = progress_callback(sh.clone(), 2, Some(tx), 100, None, 5000.0, Instant::now());
@@ -1011,7 +1129,7 @@ mod tests {
     #[test]
     fn progress_callback_accumulates_processing_time() {
         let (tx, rx) = channel();
-        let sh = Arc::new(Shared::new("x".into(), 0, vec![], None, vec![], false));
+        let sh = Arc::new(Shared::new("x".into(), 0, vec![], None, vec![], false, Default::default()));
         // `before` represents earlier multi-slot portions; queue time is not an input.
         let mut first_portion = progress_callback(sh.clone(), 0, Some(tx.clone()), 100, None, 5000.0, Instant::now());
         first_portion(40, 40, true);
@@ -1055,7 +1173,7 @@ mod tests {
         let ip = std::net::Ipv4Addr::new(127, 0, 0, 2); // this PC as well, so that no firewall asks
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let (tx, _rx) = channel();
-        let sh = Arc::new(Shared::new("x".into(), 0, vec![], None, vec![port], false));
+        let sh = Arc::new(Shared::new("x".into(), 0, vec![], None, vec![port], false, Default::default()));
         let there = || std::net::TcpStream::connect_timeout(&(ip, port).into(), std::time::Duration::from_millis(500)).is_ok();
         for _ in 0..2 {
             super::switch_doors(&sh, &tx, true, || vec![ip]).unwrap();
@@ -1065,8 +1183,22 @@ mod tests {
             assert!(!there() && !sh.open.load(SeqCst));
         }
         assert!(super::switch_doors(&sh, &tx, true, Vec::new).is_err() && !sh.open.load(SeqCst));
-        let bound = Arc::new(Shared::new("x".into(), 0, vec![], None, vec![port], true)); // --bind 0.0.0.0
+        let bound = Arc::new(Shared::new("x".into(), 0, vec![], None, vec![port], true, Default::default())); // --bind 0.0.0.0
         assert!(super::switch_lan(&bound, &tx, false).is_err() && bound.open.load(SeqCst));
 
+    }
+    /// What compose.yaml's healthcheck asks, word for word: it reads the number in the first line.
+    #[test]
+    fn not_healthy_while_the_model_loads() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = l.local_addr().unwrap();
+        let (tx, _rx) = channel();
+        super::listen(l, Arc::new(Shared::new("x".into(), 0, vec![], None, vec![at.port()], false, Default::default())), tx, None).unwrap();
+        let mut s = std::net::TcpStream::connect(at).unwrap();
+        s.write_all(b"GET /health HTTP/1.0\r\nHost: localhost\r\n\r\n").unwrap();
+        let mut all = String::new();
+        s.read_to_string(&mut all).unwrap(); // ends, because the server closes after HTTP/1.0
+        assert_eq!(all.split_whitespace().nth(1), Some("503"), "{all}");
     }
 }

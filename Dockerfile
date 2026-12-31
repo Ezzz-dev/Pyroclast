@@ -21,6 +21,8 @@ RUN if [ -n "$CHIPS" ]; then export PYROCLAST_CHIPS="$CHIPS"; fi; cargo build --
 
 # The whole ROCm image with Pyroclast in it, in case the small one lacks something: --target full
 FROM base AS full
+# On Linux, Python with Pillow opens the pictures of a chat.
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3-pil && rm -rf /var/lib/apt/lists/*
 COPY --from=build /build/target/release/pyroclast /usr/local/bin/pyroclast
 ENTRYPOINT ["pyroclast"]
 
@@ -32,6 +34,8 @@ RUN set -e; mkdir -p /runtime$PYROCLAST_ROCM/lib; cd $PYROCLAST_ROCM/lib; \
 
 FROM ${BASE_IMAGE} AS runtime
 ENV PYROCLAST_ROCM=/opt/rocm/core-10.2
+# On Linux, Python with Pillow opens the pictures of a chat.
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3-pil && rm -rf /var/lib/apt/lists/*
 COPY --from=rocm-runtime /runtime/ /
 COPY --from=build /build/target/release/pyroclast /usr/local/bin/pyroclast
 ENTRYPOINT ["pyroclast"]
